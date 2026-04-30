@@ -23,7 +23,7 @@ set -e
 
 DKMS_NAME=aic8800
 DKMS_PACKAGE_NAME=$DKMS_NAME-dkms
-DKMS_VERSION=1.0.8
+DKMS_VERSION=1.0.9
 
 postinst_found=0
 

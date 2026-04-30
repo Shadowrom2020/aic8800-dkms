@@ -5,7 +5,7 @@
 # Substituted at build time by dh_install
 PKG=aic8800
 MOD=aic8800
-VER=1.0.8
+VER=1.0.9
 
 help() {
     cat <<EOF

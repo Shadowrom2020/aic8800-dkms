@@ -1,9 +1,9 @@
 Package: aic8800-dkms
 Source: aic8800
-Version: 1.0.8-0b1
+Version: 1.0.9-0b1
 Architecture: all
 Maintainer: BrosTrend <support@brostrend.com>
-Installed-Size: 5073
+Installed-Size: 5074
 Depends: dkms (>= 2.1.0.0), eject, linux-libc-dev, libc6-dev
 Section: kernel
 Priority: optional
