@@ -1,11 +1,11 @@
 #!/bin/sh
-# Copyright 2022-2025 Alkis Georgopoulos <github.com/alkisg>
+# Copyright 2022-2026 Alkis Georgopoulos <github.com/alkisg>
 # SPDX-License-Identifier: GPL-3.0-or-later
 
 # Substituted at build time by dh_install
 PKG=aic8800
 MOD=aic8800
-VER=1.0.9
+VER=6.4.3.0
 
 help() {
     cat <<EOF
@@ -36,10 +36,6 @@ cmd_dh_install() {
     if [ "$lpkg" = "aic8800" ]; then
         re cd -
         return 0
-    elif [ "$lmod" = "8852bu" ] || [ "$lmod" = "8852cu" ]; then
-        re sed 's/^options.*/&\n#\n# Disable the Virtual CD-ROM mode\noptions usb-storage quirks=0bda:1a2b:i/' -i "$lmod.conf"
-    elif [ -f "$lmod.conf" ]; then
-        re sed 's/^options/# &/' -i "$lmod.conf"
     fi
     test -f hal/phydm/phydm_debug.h &&
         re sed 's/\bprintk/_RTW_DBG/' -i hal/phydm/phydm_debug.h

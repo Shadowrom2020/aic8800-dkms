@@ -294,16 +294,20 @@ static void aicwf_usb_rx_complete(struct urb *urb)
         aicwf_prealloc_rxbuff_free(rx_buff, &rx_priv->rxbuff_lock);
         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
         if(urb->status < 0){
-            AICWFDBG(LOGDEBUG, "%s urb->status:%d \r\n", __func__, urb->status);
+            AICWFDBG(LOGDEBUG, "%s urb->status:%d %d\r\n", __func__, urb->status, g_rwnx_plat->wait_disconnect_cb);
 
             if(g_rwnx_plat->wait_disconnect_cb == false){
                 g_rwnx_plat->wait_disconnect_cb = true;
+				printk("&aicwf_deinit_atomic %d\n", atomic_read(&aicwf_deinit_atomic));
                 if(atomic_read(&aicwf_deinit_atomic) > 0){
                     atomic_set(&aicwf_deinit_atomic, 0);
-                    down(&aicwf_deinit_sem);
+                    if (down_trylock(&aicwf_deinit_sem)) {
+						printk("%s down_tryloack fail\n", __func__);
+					}
                     AICWFDBG(LOGINFO, "%s need to wait for disconnect callback \r\n", __func__);
                 }else{
                     g_rwnx_plat->wait_disconnect_cb = false;
+                    AICWFDBG(LOGINFO, "%s wait_disconnect_cb false \r\n", __func__);
                 }
             }
 
@@ -2354,6 +2358,7 @@ static int aicwf_usb_chipmatch(struct aic_usb_dev *usb_dev, u16_l vid, u16_l pid
         return 0;
     }else if(pid == USB_PRODUCT_ID_AIC8800D81 || pid == USB_PRODUCT_ID_AIC8800D41
 		|| pid == USB_PRODUCT_ID_TENDA_U11 || pid == USB_PRODUCT_ID_TENDA_U11_PRO
+		|| pid == USB_PRODUCT_ID_TENDA_U11_BT || pid == USB_PRODUCT_ID_TENDA_U11_PRO_BT
 		|| pid == USB_PRODUCT_ID_AIC8800M80_CUS1 || pid == USB_PRODUCT_ID_AIC8800M80_CUS2
 		|| pid == USB_PRODUCT_ID_AIC8800M80_CUS3 || pid == USB_PRODUCT_ID_AIC8800M80_CUS4
 		|| pid == USB_PRODUCT_ID_AIC8800M80_CUS5 || pid == USB_PRODUCT_ID_AIC8800M80_CUS6
@@ -2561,8 +2566,12 @@ static void aicwf_usb_disconnect(struct usb_interface *intf)
 
 	if(g_rwnx_plat->wait_disconnect_cb == false){
 		atomic_set(&aicwf_deinit_atomic, 0);
-		down(&aicwf_deinit_sem);
+		//down(&aicwf_deinit_sem);
+		if (down_trylock(&aicwf_deinit_sem) != 0) {
+			printk("%s aicwf_deinit_sem already locked, skipping\n");
+		}
 	}
+    AICWFDBG(LOGINFO, "%s Enter2\r\n", __func__);
 
     if (!usb_dev){
 		AICWFDBG(LOGERROR, "%s usb_dev is null \r\n", __func__);
@@ -2631,6 +2640,8 @@ static int aicwf_usb_resume(struct usb_interface *intf)
 
         if (usb_dev->state != USB_UP_ST){
         aicwf_bus_start(usb_dev->bus_if);
+		g_rwnx_plat->wait_disconnect_cb = false;
+		atomic_set(&aicwf_deinit_atomic, 1);
         }
 
     list_for_each_entry_safe(rwnx_vif, tmp, &usb_dev->rwnx_hw->vifs, list) {
@@ -2664,6 +2675,9 @@ static struct usb_device_id aicwf_usb_id_table[] = {
     {USB_DEVICE(USB_VENDOR_ID_TENDA, USB_PRODUCT_ID_TENDA_U2)},
     {USB_DEVICE(USB_VENDOR_ID_TENDA, USB_PRODUCT_ID_TENDA_U11)},
     {USB_DEVICE(USB_VENDOR_ID_TENDA, USB_PRODUCT_ID_TENDA_U11_PRO)},
+    {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_TENDA, USB_PRODUCT_ID_TENDA_U11_BT, 0xff, 0xff, 0xff)},
+    {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_TENDA, USB_PRODUCT_ID_TENDA_U11_PRO_BT, 0xff, 0xff, 0xff)},
+    {USB_DEVICE_AND_INTERFACE_INFO(USB_VENDOR_ID_AIC_V2, USB_PRODUCT_ID_AIC8800D81, 0xff, 0xff, 0xff)},
     {USB_DEVICE(USB_VENDOR_ID_AIC_V2, USB_PRODUCT_ID_AIC8800FC_CUS1)},
     {USB_DEVICE(USB_VENDOR_ID_AIC_V2, USB_PRODUCT_ID_AIC8800FC_CUS2)},
     {USB_DEVICE(USB_VENDOR_ID_AIC_V2, USB_PRODUCT_ID_AIC8800FC_CUS3)},

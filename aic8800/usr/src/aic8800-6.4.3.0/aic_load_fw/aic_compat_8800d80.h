@@ -17,6 +17,7 @@
 #define FW_BASE_NAME_8800D80_H_U02          "fmacfw_8800d80_h_u02_ipc.bin"
 #else
 #define FW_BASE_NAME_8800D80_U02            "fmacfw_8800d80_u02.bin"
+#define FW_BASE_NAME_8800D80_BT_U02         "fmacfwbt_8800d80_u02.bin"
 #define FW_BASE_NAME_8800D80_H_U02          "fmacfw_8800d80_h_u02.bin"
 #endif
 #define FW_RF_BASE_NAME_8800D80_U02         "lmacfw_rf_8800d80_u02.bin"

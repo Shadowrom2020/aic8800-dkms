@@ -303,6 +303,8 @@ int system_config_8800d80(struct aic_usb_dev *usb_dev){
 		int syscfg_num;
 		int ret, cnt;
 		const u32 mem_addr = 0x40500000;
+        const u32 flash_read_addr = 0x8010000;
+        const u32 flash_mem_addr = 0x40100020;
 		struct dbg_mem_read_cfm rd_mem_addr_cfm;
 		ret = rwnx_send_dbg_mem_read_req(usb_dev, mem_addr, &rd_mem_addr_cfm);
 		if (ret) {
@@ -333,6 +335,37 @@ int system_config_8800d80(struct aic_usb_dev *usb_dev){
 			}
 		}
     #endif
+    
+    if (chip_mcu_id) {
+        rd_mem_addr_cfm.memdata = 0;
+        ret = rwnx_send_dbg_mem_read_req(usb_dev, flash_read_addr, &rd_mem_addr_cfm);
+        if (ret) {
+            printk("%x rd fail: %d\n", flash_read_addr, ret);
+            return ret;
+        }
+        printk("read: %x=%x\n", rd_mem_addr_cfm.memaddr, rd_mem_addr_cfm.memdata);
+        if ((rd_mem_addr_cfm.memdata == 0x11fb00) || (rd_mem_addr_cfm.memdata == 0x11fc00)) {
+            printk("unsupport bt\n");
+            usb_dev->bt_support = 0;
+            return ret;
+        } else {
+            usb_dev->bt_support = 1;
+            printk("support bt\n");
+		}
+        //cache bypass
+        ret = rwnx_send_dbg_mem_read_req(usb_dev, flash_mem_addr, &rd_mem_addr_cfm);
+        rd_mem_addr_cfm.memdata |= 0x01;
+        if (ret) {
+            printk("%x rd fail: %d\n", flash_mem_addr, ret);
+            return ret;
+        }
+        printk("usb config wr %x %x\n", flash_mem_addr, rd_mem_addr_cfm.memdata);
+        rwnx_send_dbg_mem_write_req(usb_dev, flash_mem_addr, rd_mem_addr_cfm.memdata);
+        if (ret) {
+            printk("%x wr fail: %d\n", flash_mem_addr, ret);
+            return ret;
+        }
+    }
     return 0;
 }
 
@@ -386,61 +419,70 @@ int aicfw_download_fw_8800d80(struct aic_usb_dev *usb_dev)
 
     int i = 0;
 
-#if 0
-    if (chip_id == CHIP_REV_U01) {
-        head = aicbt_patch_table_alloc(usb_dev, FW_PATCH_TABLE_NAME_8800D80);
-    } else {
-        head = aicbt_patch_table_alloc(usb_dev, FW_PATCH_TABLE_NAME_8800D80_U02);
-    }
-    if (head == NULL){
-        printk("aicbt_patch_table_alloc fail\n");
-        return -1;
-    }
+#if 1
+    if (usb_dev->bt_support) {
+        if (chip_id == CHIP_REV_U01) {
+            head = aicbt_patch_table_alloc(usb_dev, FW_PATCH_TABLE_NAME_8800D80);
+        } else {
+            head = aicbt_patch_table_alloc(usb_dev, FW_PATCH_TABLE_NAME_8800D80_U02);
+        }
+        if (head == NULL){
+            printk("aicbt_patch_table_alloc fail\n");
+            return -1;
+        }
 
-    if(head == NULL){
-        return -1;
-    }
-    if (chip_id == CHIP_REV_U01) {
-        patch_info.addr_adid = FW_RAM_ADID_BASE_ADDR_8800D80;
-        patch_info.addr_patch = FW_RAM_PATCH_BASE_ADDR_8800D80;
-    } else if (chip_id == CHIP_REV_U02 || chip_id == CHIP_REV_U03) {
-        patch_info.addr_adid = FW_RAM_ADID_BASE_ADDR_8800D80_U02;
-        patch_info.addr_patch = FW_RAM_PATCH_BASE_ADDR_8800D80_U02;
-    }
-    aicbt_patch_info_unpack(&patch_info, head);
-    if(patch_info.info_len == 0) {
-        printk("%s, aicbt_patch_info_unpack fail\n", __func__);
-        return -1;
-    }
+        if(head == NULL){
+            return -1;
+        }
+        if (chip_id == CHIP_REV_U01) {
+            patch_info.addr_adid = FW_RAM_ADID_BASE_ADDR_8800D80;
+            patch_info.addr_patch = FW_RAM_PATCH_BASE_ADDR_8800D80;
+        } else if (chip_id == CHIP_REV_U02 || chip_id == CHIP_REV_U03) {
+            patch_info.addr_adid = FW_RAM_ADID_BASE_ADDR_8800D80_U02;
+            patch_info.addr_patch = FW_RAM_PATCH_BASE_ADDR_8800D80_U02;
+        }
+        aicbt_patch_info_unpack(&patch_info, head);
+        if(patch_info.info_len == 0) {
+            printk("%s, aicbt_patch_info_unpack fail\n", __func__);
+            return -1;
+        }
 
-    printk("addr_adid 0x%x, addr_patch 0x%x\n", patch_info.addr_adid, patch_info.addr_patch);
+        printk("addr_adid 0x%x, addr_patch 0x%x\n", patch_info.addr_adid, patch_info.addr_patch);
+    }
 #endif
     if(testmode == FW_NORMAL_MODE){
 
         if (chip_id != CHIP_REV_U01){
-            #if 0
-            if(rwnx_plat_bin_fw_upload_android(usb_dev, patch_info.addr_adid, FW_ADID_BASE_NAME_8800D80_U02)) {
-                return -1;
-            }
-            if(rwnx_plat_bin_fw_upload_android(usb_dev, patch_info.addr_patch, FW_PATCH_BASE_NAME_8800D80_U02)) {
-                return -1;
-            }
+            #if 1
+			if (usb_dev->bt_support) {
+				if(rwnx_plat_bin_fw_upload_android(usb_dev, patch_info.addr_adid, FW_ADID_BASE_NAME_8800D80_U02)) {
+					return -1;
+				}
+				if(rwnx_plat_bin_fw_upload_android(usb_dev, patch_info.addr_patch, FW_PATCH_BASE_NAME_8800D80_U02)) {
+					return -1;
+				}
 
-            if (aicbt_ext_patch_data_load(usb_dev, &patch_info)) {
-                return -1;
-            }
+				if (aicbt_ext_patch_data_load(usb_dev, &patch_info)) {
+					return -1;
+				}
 
-            if (aicbt_patch_table_load(usb_dev, head)) {
-                return -1;
-            }
+				if (aicbt_patch_table_load(usb_dev, head)) {
+					return -1;
+				}
+			}
             #endif
 
             if (IS_CHIP_ID_H()){
                 if(rwnx_plat_bin_fw_upload_android(usb_dev, RAM_FMAC_FW_ADDR_8800D80_U02, FW_BASE_NAME_8800D80_H_U02))
                     return -1;
             } else {
-                if(rwnx_plat_bin_fw_upload_android(usb_dev, RAM_FMAC_FW_ADDR_8800D80_U02, FW_BASE_NAME_8800D80_U02))
-                    return -1;
+                if (usb_dev->bt_support) {
+                    if(rwnx_plat_bin_fw_upload_android(usb_dev, RAM_FMAC_FW_ADDR_8800D80_U02, FW_BASE_NAME_8800D80_BT_U02))
+                        return -1;
+                } else {
+                    if(rwnx_plat_bin_fw_upload_android(usb_dev, RAM_FMAC_FW_ADDR_8800D80_U02, FW_BASE_NAME_8800D80_U02))
+                        return -1;
+                }
             }
             #if 0
             if(rwnx_plat_bin_fw_upload_android(usb_dev, FW_RAM_CALIBMODE_ADDR_8800D80_U02, FW_CALIBMODE_NAME_8800D80_U02)) {

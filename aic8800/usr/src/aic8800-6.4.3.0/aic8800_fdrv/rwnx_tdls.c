@@ -115,24 +115,12 @@ rwnx_prep_tdls_direct(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
 
     switch (action_code) {
     case WLAN_PUB_ACTION_TDLS_DISCOVER_RES:
-#if (LINUX_VERSION_CODE >= HIGH_KERNEL_VERSION5)
-        {
-            u8 *pos = skb_put(skb, 4);
-            u16 capab = cpu_to_le16(rwnx_get_tdls_sta_capab(rwnx_vif, status_code));
-
-            mgmt->u.action.category = WLAN_CATEGORY_PUBLIC;
-            *pos++ = WLAN_PUB_ACTION_TDLS_DISCOVER_RES;
-            *pos++ = dialog_token;
-            memcpy(pos, &capab, sizeof(capab));
-        }
-#else
         skb_put(skb, 1 + sizeof(mgmt->u.action.u.tdls_discover_resp));
         mgmt->u.action.category = WLAN_CATEGORY_PUBLIC;
         mgmt->u.action.u.tdls_discover_resp.action_code = WLAN_PUB_ACTION_TDLS_DISCOVER_RES;
         mgmt->u.action.u.tdls_discover_resp.dialog_token = dialog_token;
         mgmt->u.action.u.tdls_discover_resp.capability =
             cpu_to_le16(rwnx_get_tdls_sta_capab(rwnx_vif, status_code));
-#endif
         break;
     default:
         return -EINVAL;

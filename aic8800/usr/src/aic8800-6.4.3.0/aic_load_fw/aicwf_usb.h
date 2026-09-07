@@ -225,6 +225,7 @@ struct aic_usb_dev {
     bool tbusy;
     bool app_cmp;
     u32 fw_version_uint;
+	bool bt_support;
 };
 
 extern void aicwf_usb_exit(void);
