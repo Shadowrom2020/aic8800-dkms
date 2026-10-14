@@ -15,7 +15,6 @@
 #include "lmac_msg.h"
 #include "aicwf_debug.h"
 
-
 #if 0
 #ifdef CONFIG_RWNX_DBG
 /*  #define RWNX_DBG(format, arg...) pr_warn(format, ## arg) */
@@ -35,6 +34,8 @@ enum rwnx_dev_flag {
 
 struct rwnx_hw;
 struct rwnx_sta;
+
+int rwnx_init_aic(struct rwnx_hw *rwnx_hw);
 
 /**
  * struct rwnx_ipc_elem - Generic IPC buffer of fixed size
@@ -83,8 +84,6 @@ struct rwnx_ipc_dbgdump_elem {
     struct mutex mutex;
     struct rwnx_ipc_elem_var buf;
 };
-
-static const u32 rwnx_rxbuff_pattern = 0xCAFEFADE;
 
 /*
  * Maximum Length of Radiotap header vendor specific data(in bytes)

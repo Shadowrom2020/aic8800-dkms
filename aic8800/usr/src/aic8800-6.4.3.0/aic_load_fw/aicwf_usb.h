@@ -10,109 +10,74 @@
 #define _AICWF_USB_H_
 
 #include <linux/usb.h>
-#include <linux/skbuff.h>
-#include <linux/if_ether.h>
-#include <linux/ieee80211.h>
-#include <linux/semaphore.h>
-
-#include "aicbluetooth_cmds.h"
+#include "rwnx_cmds.h"
 
 #ifdef AICWF_USB_SUPPORT
 
 /* USB Device ID */
-#define USB_VENDOR_ID_AIC               0xA69C
-#define USB_VENDOR_ID_AIC_V2            0x368B
-#define USB_DEVICE_ID_AIC               0x8800
-#define USB_DEVICE_ID_AIC_8801          0x8801
+#define USB_VENDOR_ID_AIC                0xA69C
+#define USB_VENDOR_ID_AIC_V2             0x368B
+#define USB_VENDOR_ID_TENDA              0x2604
+#define USB_VENDOR_ID_TP                 0x2357
+#define USB_VENDOR_ID_TP2                0x3625
+#define USB_VENDOR_ID_MERCUSYS            0x2c4e
 
-#define CHIP_REV_U01        0x1
-#define CHIP_REV_U02        0x3
-#define CHIP_REV_U03        0x7
-#define CHIP_REV_U04        0xf
-#define CHIP_REV_U05        0x1f
-#define CHIP_SUB_REV_U04    0x20
+#ifndef CONFIG_USB_BT
+#define USB_PRODUCT_ID_AIC8800               0x8800
+#else
+#define USB_PRODUCT_ID_AIC8801				0x8801
+#define USB_PRODUCT_ID_AIC8800DC			0x88dc
+#define USB_PRODUCT_ID_AIC8800DW            0x88dd
+#define USB_PRODUCT_ID_AIC8800FC_U2         0x88de
+#define USB_PRODUCT_ID_AIC8800FC            0x88df
+#define USB_PRODUCT_ID_AIC8800FC_CUS2       0x88e0
+#define USB_PRODUCT_ID_AIC8800FC_CUS3       0x88e1
+#define USB_PRODUCT_ID_AIC8800FC_CUS4       0x88e2
+#define USB_PRODUCT_ID_AIC8800FC_CUS5       0x88e3
+#define USB_PRODUCT_ID_AIC8800FC_CUS6       0x88e5
+#define USB_PRODUCT_ID_TENDA                0x0013
+#define USB_PRODUCT_ID_TENDA_U2             0x0014
+#define USB_PRODUCT_ID_TP                   0x0147
+#define USB_PRODUCT_ID_TP2                  0x0110
+#define USB_PRODUCT_ID_MERCUSYS             0x0114
+#define USB_PRODUCT_ID_MERCUSYS2            0x0126
+#endif
 
 enum AICWF_IC{
-    PRODUCT_ID_AIC8800 =   0,
-    PRODUCT_ID_AIC8801,
-    PRODUCT_ID_AIC8800DC,
-    PRODUCT_ID_AIC8800DW,
-    PRODUCT_ID_AIC8800D80,
-    PRODUCT_ID_AIC8800D81,
-    PRODUCT_ID_AIC8800D80X2,
-    PRODUCT_ID_AIC8800D81X2,
-    PRODUCT_ID_AIC8800D89X2,
+	PRODUCT_ID_AIC8801	=	0,
+	PRODUCT_ID_AIC8800DC,
+	PRODUCT_ID_AIC8800DW,
+	PRODUCT_ID_AIC8800D80
 };
 
 
-#define AICWF_USB_RX_URBS               (20)
-#define AICWF_USB_TX_URBS               (30)
-#define AICWF_USB_TX_LOW_WATER          (AICWF_USB_TX_URBS/4)
-#define AICWF_USB_TX_HIGH_WATER         (AICWF_USB_TX_LOW_WATER*3)
-#define AICWF_USB_MAX_PKT_SIZE          (2048)
-
-#ifdef CONFIG_RFTEST
-#define FW_RF_PATCH_BASE_NAME           "fw_patch.bin"
-#define FW_RF_ADID_BASE_NAME            "fw_adid.bin"
-#define FW_RF_BASE_NAME                 "fmacfw_rf.bin"
-#define FW_PATCH_BASE_NAME              "fw_patch.bin"
-#define FW_ADID_BASE_NAME               "fw_adid.bin"
-#define FW_BASE_NAME                    "fmacfw.bin"
-#define FW_BLE_SCAN_WAKEUP_NAME         "fw_ble_scan.bin"
-#define FW_BLE_SCAN_AD_FILTER_NAME      "fw_ble_scan_ad_filter.bin"
-
-#define FW_PATCH_BASE_NAME_PC           "fw_patch.bin"
-#define FW_ADID_BASE_NAME_PC            "fw_adid.bin"
-#define FW_BASE_NAME_PC                 "fmacfw.bin"
-#define FW_RF_PATCH_BASE_NAME_PC        "fw_patch.bin"
-#define FW_RF_ADID_BASE_NAME_PC         "fw_adid.bin"
-#define FW_RF_BASE_NAME_PC              "fmacfw_rf.bin"
-#define FW_PATCH_TEST_BASE_NAME      	"fw_patch_test.bin"
-#define FW_PATCH_BASE_NAME_U03          "fw_patch_u03.bin"
-#define FW_ADID_BASE_NAME_U03           "fw_adid_u03.bin"
-
+#define AICWF_USB_RX_URBS               (20)//(200)
+#ifdef CONFIG_USB_MSG_IN_EP
+#define AICWF_USB_MSG_RX_URBS           (50)
+#endif
+#ifdef CONFIG_USB_TX_AGGR
+#define TXQLEN                          (2048*4)
+#define AICWF_USB_TX_URBS               (50)
 #else
-#define FW_PATCH_BASE_NAME              "fw_patch.bin"
-#define FW_ADID_BASE_NAME               "fw_adid.bin"
-#define FW_BASE_NAME                    "fmacfw.bin"
+#define AICWF_USB_TX_URBS               200//(100)
 #endif
-
-#define FW_PATCH_TABLE_NAME             "fw_patch_table.bin"
-#define FW_PATCH_TABLE_NAME_U03         "fw_patch_table_u03.bin"
-#define FW_USERCONFIG_NAME              "aic_userconfig.txt"
-#define FW_M2D_OTA_NAME                 "m2d_ota.bin"
-
-   /*8800 use 0x100000, 8800D80 use 0x160000*/
-#define RAM_FW_BLE_SCAN_WAKEUP_ADDR_8800D80		0x00160000
-#define RAM_FW_BLE_SCAN_WAKEUP_ADDR		0x00100000
-#define RAM_FW_ADDR                     0x00110000
-#define FW_RAM_ADID_BASE_ADDR           0x00161928
-#define FW_RAM_PATCH_BASE_ADDR          0x00100000
-#define FW_RAM_PATCH_BASE_ADDR_U03      0x00100000
-#define FW_PATCH_TEST_BASE_ADDR         0x00100000
-#define RAM_FW_BLE_WAKEUP_OUT_ADDR		0x0015f000
-
-enum {
-    FW_NORMAL_MODE,
-    FW_TEST_MODE,
-    FW_BLE_SCAN_WAKEUP_MODE,
-    FW_M2D_OTA_MODE,
-    FW_DPDCALIB_MODE,
-    FW_BLE_SCAN_AD_FILTER_MODE,
-};
-
-
-#if 0
-#define FW_NAME2                    FW_BASE_NAME".bin"
-#define FW_PATCH_BIN_NAME           FW_PATCH_BASE_NAME".bin"
-#define FW_ADID_BIN_NAME            FW_ADID_BASE_NAME".bin"
+#define AICWF_USB_TX_LOW_WATER         (AICWF_USB_TX_URBS/4)//25%
+#define AICWF_USB_TX_HIGH_WATER        (AICWF_USB_TX_LOW_WATER*3)//75%
+#ifdef CONFIG_USB_RX_AGGR
+#define AICWF_USB_MAX_PKT_SIZE          (2048*30)
+#else
+#define AICWF_USB_MAX_PKT_SIZE          (2048)
 #endif
+#define AICWF_USB_FC_PERSTA_HIGH_WATER		64
+#define AICWF_USB_FC_PERSTA_LOW_WATER		16
+
 
 typedef enum {
     USB_TYPE_DATA         = 0X00,
     USB_TYPE_CFG          = 0X10,
     USB_TYPE_CFG_CMD_RSP  = 0X11,
-    USB_TYPE_CFG_DATA_CFM = 0X12
+    USB_TYPE_CFG_DATA_CFM = 0X12,
+    USB_TYPE_CFG_PRINT    = 0X13
 } usb_type;
 
 enum aicwf_usb_state {
@@ -121,90 +86,68 @@ enum aicwf_usb_state {
     USB_SLEEP_ST
 };
 
-#define MAX_AD_FILTER_NUM        5// Max AD Filter num
-#define MAX_GPIO_TRIGGER_NUM     2// Max user config num of gpio
-#define MAX_ROLE_COMNO_IDX_NUM   2// Max num of ad role type combo,form( enum gpio_combo_idx) 
-
-
-#define AD_ROLE_FLAG         0x0f
-#define ROLE_COMBO_IDX_FLAG  0xf0
-
-enum ad_role_type {
-    ROLE_ONLY,// ROLE_ONLY will trigger wake up immediately.
-    ROLE_COMBO,//ROLE_COMBO will trigger When all the conditions (ad_role == ROLE_COMBO,and ad_filter is matching)are met.
-};
-
-enum gpio_combo_idx {
-    COMBO_0,
-    COMBO_1,
-};
-
-enum gpio_trigger_bit {
-    TG_IDX_0 = (1<<0),
-    TG_IDX_1 = (1<<1),
-};
-
-/* BD Address */
-typedef struct {
-	uint8_t addr[6];
-}bdaddr_t;
-
-struct wakeup_ad_data_filter {
-    uint32_t ad_data_mask;
-    uint8_t gpio_trigger_idx;
-    uint8_t ad_role;//from enum ad_role_type 
-    uint8_t ad_len;
-    uint8_t ad_type;
-    uint8_t ad_data[31];
-	bdaddr_t wl_addr;
-};
-
-struct ble_wakeup_param_t {
-    uint32_t magic_num;// "BLES" = 0x53454C42
-    uint32_t delay_scan_to;// timeout for start scan in ms
-    uint32_t reboot_to;// timeout for reboot in ms
-    uint32_t gpio_num[MAX_GPIO_TRIGGER_NUM];
-    uint32_t gpio_dft_lvl[MAX_GPIO_TRIGGER_NUM];
-    struct wakeup_ad_data_filter ad_filter[MAX_AD_FILTER_NUM];
-};
-
 struct aicwf_usb_buf {
     struct list_head list;
     struct aic_usb_dev *usbdev;
     struct urb *urb;
     struct sk_buff *skb;
+#ifdef CONFIG_PREALLOC_RX_SKB
+    struct rx_buff *rx_buff;
+#endif
     #ifdef CONFIG_USB_NO_TRANS_DMA_MAP
     u8 *data_buf;
     dma_addr_t data_dma_trans_addr;
     #endif
     bool cfm;
+    #ifdef CONFIG_USB_TX_AGGR
+    u8 aggr_cnt;
+    #endif
+	u8* usb_align_data;
 };
 
 struct aic_usb_dev {
-    struct rwnx_cmd_mgr cmd_mgr;
+    struct rwnx_hw *rwnx_hw;
     struct aicwf_bus *bus_if;
     struct usb_device *udev;
     struct device *dev;
     struct aicwf_rx_priv* rx_priv;
     enum aicwf_usb_state state;
+    struct rwnx_cmd_mgr cmd_mgr;
+
+#ifdef CONFIG_USB_TX_AGGR
+    struct aicwf_tx_priv *tx_priv;
+#endif
 
     struct usb_anchor rx_submitted;
+    struct usb_anchor tx_submitted;
     struct work_struct rx_urb_work;
+#ifdef CONFIG_USB_MSG_IN_EP
+	struct usb_anchor msg_rx_submitted;
+	struct work_struct msg_rx_urb_work;
+#endif
 
     spinlock_t rx_free_lock;
     spinlock_t tx_free_lock;
     spinlock_t tx_post_lock;
     spinlock_t tx_flow_lock;
+#ifdef CONFIG_USB_MSG_IN_EP
+	spinlock_t msg_rx_free_lock;
+#endif
 
     struct list_head rx_free_list;
     struct list_head tx_free_list;
     struct list_head tx_post_list;
+#ifdef CONFIG_USB_MSG_IN_EP
+	struct list_head msg_rx_free_list;
+#endif
 
     uint bulk_in_pipe;
     uint bulk_out_pipe;
-#ifdef CONFIG_USB_MSG_EP
-	uint msg_out_pipe;
-	uint use_msg_ep;
+#ifdef CONFIG_USB_MSG_OUT_EP
+    uint msg_out_pipe;
+#endif
+#ifdef CONFIG_USB_MSG_IN_EP
+	uint msg_in_pipe;
 #endif
 
     int tx_free_count;
@@ -212,6 +155,9 @@ struct aic_usb_dev {
 
     struct aicwf_usb_buf usb_tx_buf[AICWF_USB_TX_URBS];
     struct aicwf_usb_buf usb_rx_buf[AICWF_USB_RX_URBS];
+#ifdef CONFIG_USB_MSG_IN_EP
+	struct aicwf_usb_buf usb_msg_rx_buf[AICWF_USB_MSG_RX_URBS];
+#endif
 
     int msg_finished;
     wait_queue_head_t msg_wait;
@@ -220,20 +166,29 @@ struct aic_usb_dev {
     #ifdef CONFIG_USB_NO_TRANS_DMA_MAP
     dma_addr_t cmd_dma_trans_addr;
     #endif
-    
-    u16 chipid;
+
+#ifdef CONFIG_RX_TASKLET//AIDEN tasklet
+	struct tasklet_struct recv_tasklet;
+#endif
+#ifdef CONFIG_TX_TASKLET//AIDEN tasklet
+	struct tasklet_struct xmit_tasklet;
+#endif
+	u16 chipid;
     bool tbusy;
-    bool app_cmp;
-    u32 fw_version_uint;
-	bool bt_support;
 };
 
 extern void aicwf_usb_exit(void);
 extern void aicwf_usb_register(void);
-extern void aicwf_usb_tx_flowctrl(struct aic_usb_dev *usb_dev, bool state);
+extern void aicwf_usb_tx_flowctrl(struct rwnx_hw *rwnx_hw, bool state);
+void aicwf_usb_cancel_all_urbs(struct aic_usb_dev *usb_dev);
+#ifdef CONFIG_USB_MSG_IN_EP
+int usb_msg_busrx_thread(void *data);
+#endif
 int usb_bustx_thread(void *data);
 int usb_busrx_thread(void *data);
-int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv);
+
+
+extern void aicwf_hostif_ready(void);
 
 #endif /* AICWF_USB_SUPPORT */
 #endif /* _AICWF_USB_H_       */

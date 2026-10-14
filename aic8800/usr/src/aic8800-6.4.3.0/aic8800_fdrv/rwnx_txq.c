@@ -12,7 +12,6 @@
 #include "rwnx_tx.h"
 #include "ipc_host.h"
 #include "rwnx_events.h"
-#include "rwnx_gki.h"
 
 /******************************************************************************
  * Utils functions
@@ -23,7 +22,7 @@ const int nx_tid_prio[NX_NB_TID_PER_STA] = {7, 6, 5, 4, 3, 0, 2, 1};
 static inline int rwnx_txq_sta_idx(struct rwnx_sta *sta, u8 tid)
 {
     if (is_multicast_sta(sta->sta_idx)){
-        if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+        if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) || 
             ((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
             g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DW) && chip_id < 3)){
                 return NX_FIRST_VIF_TXQ_IDX_FOR_OLD_IC + sta->vif_idx;
@@ -37,7 +36,7 @@ static inline int rwnx_txq_sta_idx(struct rwnx_sta *sta, u8 tid)
 
 static inline int rwnx_txq_vif_idx(struct rwnx_vif *vif, u8 type)
 {
-    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) || 
         ((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
         g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DW) && chip_id < 3)){
             return NX_FIRST_VIF_TXQ_IDX_FOR_OLD_IC + master_vif_idx(vif) + (type * NX_VIRT_DEV_MAX);
@@ -98,7 +97,7 @@ static void rwnx_txq_init(struct rwnx_txq *txq, int idx, u8 status,
     int nx_bcmc_txq_ndev_idx = NX_BCMC_TXQ_NDEV_IDX;
     int nx_first_vif_txq_idx = NX_FIRST_VIF_TXQ_IDX;
 	
-    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) || 
         ((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
         g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DW) && chip_id < 3)){
             nx_first_unk_txq_idx = NX_FIRST_UNK_TXQ_IDX_FOR_OLD_IC;
@@ -151,7 +150,7 @@ static void rwnx_txq_init(struct rwnx_txq *txq, int idx, u8 status,
  * @rwnx_hw: main driver data
  * @txq: txq to flush
  */
-void rwnx_txq_flush(struct rwnx_hw *rwnx_hw, struct rwnx_txq *txq)
+static void rwnx_txq_flush(struct rwnx_hw *rwnx_hw, struct rwnx_txq *txq)
 {
     struct sk_buff *skb;
 
@@ -344,7 +343,7 @@ void rwnx_txq_offchan_init(struct rwnx_vif *rwnx_vif)
     struct rwnx_txq *txq;
     int nx_off_chan_txq_idx = NX_OFF_CHAN_TXQ_IDX;
 
-    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) || 
         ((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
         g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DW) && chip_id < 3)){
             nx_off_chan_txq_idx = NX_OFF_CHAN_TXQ_IDX_FOR_OLD_IC;
@@ -369,7 +368,7 @@ void rwnx_txq_offchan_deinit(struct rwnx_vif *rwnx_vif)
     struct rwnx_txq *txq;
     int nx_off_chan_txq_idx = NX_OFF_CHAN_TXQ_IDX;
 
-    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) || 
         ((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
         g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DW) && chip_id < 3)){
             nx_off_chan_txq_idx = NX_OFF_CHAN_TXQ_IDX_FOR_OLD_IC;
@@ -638,6 +637,7 @@ void rwnx_txq_vif_for_each_sta(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vi
     }
     case NL80211_IFTYPE_AP_VLAN:
         rwnx_vif = rwnx_vif->ap_vlan.master;
+        __attribute__((__fallthrough__));
     case NL80211_IFTYPE_AP:
     case NL80211_IFTYPE_MESH_POINT:
     case NL80211_IFTYPE_P2P_GO:
@@ -753,7 +753,7 @@ void rwnx_txq_offchan_start(struct rwnx_hw *rwnx_hw)
     struct rwnx_txq *txq;
     int nx_off_chan_txq_idx = NX_OFF_CHAN_TXQ_IDX;
 
-    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) ||
+    if((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8801) || 
         ((g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
         g_rwnx_plat->usbdev->chipid == PRODUCT_ID_AIC8800DW) && chip_id < 3)){
             nx_off_chan_txq_idx = NX_OFF_CHAN_TXQ_IDX_FOR_OLD_IC;
@@ -845,7 +845,7 @@ int rwnx_txq_queue_skb(struct sk_buff *skb, struct rwnx_txq *txq,
         skb_queue_tail(&txq->sk_list, skb);
     } else {
         if (txq->last_retry_skb)
-            rwnx_skb_append(txq->last_retry_skb, skb, &txq->sk_list);
+            skb_append(txq->last_retry_skb, skb, &txq->sk_list);
         else
             skb_queue_head(&txq->sk_list, skb);
 
@@ -1226,12 +1226,10 @@ bool rwnx_txq_select_user(struct rwnx_hw *rwnx_hw, bool mu_lock,
  *
  * To be called with tx_lock hold
  */
-#define ALL_HWQ_MASK  ((1 << CONFIG_USER_MAX) - 1)
-
 void rwnx_hwq_process(struct rwnx_hw *rwnx_hw, struct rwnx_hwq *hwq)
 {
     struct rwnx_txq *txq, *next;
-    int user, credit_map = 0;
+    int user;
     bool mu_enable;
 #ifndef CONFIG_ONE_TXQ
     unsigned long flags;
@@ -1242,8 +1240,6 @@ void rwnx_hwq_process(struct rwnx_hw *rwnx_hw, struct rwnx_hwq *hwq)
     hwq->need_processing = false;
 
     mu_enable = rwnx_txq_take_mu_lock(rwnx_hw);
-    if (!mu_enable)
-        credit_map = ALL_HWQ_MASK - 1;
 
     list_for_each_entry_safe(txq, next, &hwq->list, sched_list) {
         struct rwnx_txhdr *txhdr = NULL;
@@ -1256,9 +1252,7 @@ void rwnx_hwq_process(struct rwnx_hw *rwnx_hw, struct rwnx_hwq *hwq)
         /* sanity check for debug */
         BUG_ON(!(txq->status & RWNX_TXQ_IN_HWQ_LIST));
 		if(txq->idx == TXQ_INACTIVE){
-			AICWFDBG(LOGERROR, "%s txq->idx == TXQ_INACTIVE \r\n", __func__);
-            rwnx_txq_del_from_hw_list(txq);
-            rwnx_txq_flush(rwnx_hw, txq);            
+			printk("%s txq->idx == TXQ_INACTIVE \r\n", __func__);
 			continue;
 		}
         BUG_ON(txq->idx == TXQ_INACTIVE);

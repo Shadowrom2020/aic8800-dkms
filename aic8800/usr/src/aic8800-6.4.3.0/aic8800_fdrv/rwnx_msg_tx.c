@@ -22,12 +22,8 @@
 #include "aicwf_txrxif.h"
 #include "rwnx_strs.h"
 
-#ifdef RF_WRITE_FILE
-#include <linux/fs.h>
-#endif
 
-
-const struct mac_addr mac_addr_bcst = {{0xFFFF, 0xFFFF, 0xFFFF}};
+static const struct mac_addr mac_addr_bcst = {{0xFFFF, 0xFFFF, 0xFFFF}};
 
 /* Default MAC Rx filters that can be changed by mac80211
  * (via the configure_filter() callback) */
@@ -71,18 +67,18 @@ const int chnl2bw[] = {
     [PHY_CHNL_BW_80P80]   = NL80211_CHAN_WIDTH_80P80,
 };
 
-#define RWNX_CMD_ARRAY_SIZE 40
+#define RWNX_CMD_ARRAY_SIZE 20
 #define RWNX_CMD_HIGH_WATER_SIZE RWNX_CMD_ARRAY_SIZE/2
 //#define RWNX_MSG_ARRAY_SIZE 20
 
-struct rwnx_cmd cmd_array[RWNX_CMD_ARRAY_SIZE];
+static struct rwnx_cmd cmd_array[RWNX_CMD_ARRAY_SIZE];
 //struct lmac_msg msg_array[RWNX_MSG_ARRAY_SIZE];
 
 static spinlock_t cmd_array_lock;
 //static spinlock_t msg_array_lock;
 
 //int msg_array_index = 0;
-int cmd_array_index = 0;
+static int cmd_array_index = 0;
 
 
 
@@ -135,7 +131,7 @@ static inline bool is_non_blocking_msg(int id)
 static inline u8_l get_chan_flags(uint32_t flags)
 {
     u8_l chan_flags = 0;
-#ifdef CONFIG_RADAR_OR_IR_DETECT
+#ifdef RADAR_OR_IR_DETECT
     #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 14, 0)
     if (flags & IEEE80211_CHAN_PASSIVE_SCAN)
     #else
@@ -171,9 +167,10 @@ static inline void limit_chan_bw(u8_l *bw, u16_l primary, u16_l *center1)
     *center1 = primary + new_oft;
 }
 
-struct rwnx_cmd *rwnx_cmd_malloc(void){
+static struct rwnx_cmd *rwnx_cmd_malloc(void){
 	struct rwnx_cmd *cmd = NULL;
 	unsigned long flags = 0;
+	bool pending = false;
 
 	spin_lock_irqsave(&cmd_array_lock, flags);
 
@@ -186,16 +183,21 @@ struct rwnx_cmd *rwnx_cmd_malloc(void){
 		}
 	}
 
-	if(cmd_array_index >= RWNX_CMD_HIGH_WATER_SIZE){
-		AICWFDBG(LOGERROR, "%s cmd(%d) was pending...\r\n", __func__, cmd_array_index);
-		mdelay(100);
-	}
+	pending = (cmd_array_index >= RWNX_CMD_HIGH_WATER_SIZE);
 
 	if(!cmd){
 		AICWFDBG(LOGERROR, "%s array is empty...\r\n", __func__);
 	}
 
 	spin_unlock_irqrestore(&cmd_array_lock, flags);
+
+	/* Backpressure when the pool is above high-water. Delay OUTSIDE the lock:
+	   the original mdelay ran under spin_lock_irqsave, stalling every cmd
+	   alloc/free with IRQs disabled for 100ms. */
+	if(pending){
+		AICWFDBG(LOGERROR, "%s cmd pool pending...\r\n", __func__);
+		mdelay(100);
+	}
 
 	return cmd;
 }
@@ -390,6 +392,7 @@ static int rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
     struct rwnx_cmd *cmd;
     bool nonblock;
     int ret = 0;
+    u8_l empty = 0;
 
     //RWNX_DBG(RWNX_FN_ENTRY_STR);
     AICWFDBG(LOGDEBUG, "%s (%d)%s reqcfm:%d in_softirq:%d in_atomic:%d\r\n",
@@ -438,6 +441,11 @@ static int rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
     //nonblock = is_non_blocking_msg(msg->id);
     nonblock = 0;//AIDEN
     cmd = rwnx_cmd_malloc();//kzalloc(sizeof(struct rwnx_cmd), nonblock ? GFP_ATOMIC : GFP_KERNEL);
+    if (!cmd) {
+        AICWFDBG(LOGERROR, "%s: cmd pool exhausted, dropping msg\n", __func__);
+        rwnx_msg_free(rwnx_hw, msg_params);
+        return -ENOMEM;
+    }
     cmd->result  = -EINTR;
     cmd->id      = msg->id;
     cmd->reqid   = reqid;
@@ -447,7 +455,7 @@ static int rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
         cmd->flags = RWNX_CMD_FLAG_NONBLOCK;
     if (reqcfm)
         cmd->flags |= RWNX_CMD_FLAG_REQ_CFM;
-#if 0
+
     if(cfm != NULL) {
         do {
             if(rwnx_hw->cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED)
@@ -471,7 +479,7 @@ static int rwnx_send_msg(struct rwnx_hw *rwnx_hw, const void *msg_params,
              }
 	} while(!empty);//wait for cmd queue empty
     }
-#endif
+
     if(reqcfm) {
         cmd->flags &= ~RWNX_CMD_FLAG_WAIT_ACK; // we don't need ack any more
         ret = rwnx_hw->cmd_mgr->queue(rwnx_hw->cmd_mgr, cmd);
@@ -515,6 +523,11 @@ static int rwnx_send_msg1(struct rwnx_hw *rwnx_hw, const void *msg_params,
     //nonblock = is_non_blocking_msg(msg->id);
 	nonblock = 0;
     cmd = rwnx_cmd_malloc();//kzalloc(sizeof(struct rwnx_cmd), nonblock ? GFP_ATOMIC : GFP_KERNEL);
+    if (!cmd) {
+        AICWFDBG(LOGERROR, "%s: cmd pool exhausted, dropping msg\n", __func__);
+        rwnx_msg_free(rwnx_hw, msg_params);
+        return -ENOMEM;
+    }
     cmd->result  = -EINTR;
     cmd->id      = msg->id;
     cmd->reqid   = reqid;
@@ -617,6 +630,7 @@ int rwnx_send_add_if(struct rwnx_hw *rwnx_hw, const unsigned char *mac,
     //case NL80211_IFTYPE_P2P_DEVICE:
     case NL80211_IFTYPE_P2P_CLIENT:
         add_if_req_param->p2p = true;
+        __attribute__((__fallthrough__));
         // no break
     #endif /* CONFIG_RWNX_FULLMAC */
     case NL80211_IFTYPE_STATION:
@@ -630,6 +644,7 @@ int rwnx_send_add_if(struct rwnx_hw *rwnx_hw, const unsigned char *mac,
     #ifdef CONFIG_RWNX_FULLMAC
     case NL80211_IFTYPE_P2P_GO:
         add_if_req_param->p2p = true;
+        __attribute__((__fallthrough__));
         // no break
     #endif /* CONFIG_RWNX_FULLMAC */
     case NL80211_IFTYPE_AP:
@@ -1068,31 +1083,6 @@ int rwnx_send_arpoffload_en_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_v
 }
 #endif
 
-int rwnx_send_disable_agg_req(struct rwnx_hw *rwnx_hw, u8_l agg_disable, u8_l agg_disable_rx, u8_l sta_idx)
-{
-    struct mm_set_agg_disable_req *req;
-    int error;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    /* Build the MM_SET_AGG_DISABLE_REQ message */
-    req = rwnx_msg_zalloc(MM_SET_AGG_DISABLE_REQ, TASK_MM, DRV_TASK_ID,
-                                  sizeof(struct mm_set_agg_disable_req));
-
-    if (!req) {
-        return -ENOMEM;
-    }
-
-    req->disable = agg_disable;
-    req->staidx = sta_idx;
-    req->disable_rx = agg_disable_rx;
-
-    /* Send the MM_SET_AGG_DISABLE_REQ message to UMAC FW */
-    error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_AGG_DISABLE_CFM, NULL);
-
-    return (error);
-};
-
 int rwnx_send_coex_req(struct rwnx_hw *rwnx_hw, u8_l disable_coexnull, u8_l enable_nullcts)
 {
     struct mm_set_coex_req *coex_req;
@@ -1142,7 +1132,7 @@ int rwnx_send_rf_config_req(struct rwnx_hw *rwnx_hw, u8_l ofst, u8_l sel, u8_l *
     rf_config_req->table_num = 16;
     rf_config_req->deft_page = 0;
 
-    memcpy(rf_config_req->data, tbl, len);
+	memcpy(rf_config_req->data, tbl, len);
 
     /* Send the MM_SET_RF_CONFIG_REQ message to UMAC FW */
     error = rwnx_send_msg(rwnx_hw, rf_config_req, 1, MM_SET_RF_CONFIG_CFM, NULL);
@@ -1150,320 +1140,53 @@ int rwnx_send_rf_config_req(struct rwnx_hw *rwnx_hw, u8_l ofst, u8_l sel, u8_l *
     return (error);
 }
 
-#ifdef RF_WRITE_FILE
-
-#define FW_PATH_MAX_LEN_RF 200
-extern char aic_fw_path[FW_PATH_MAX_LEN_RF];
-
-int rwnx_rf_write_file(void *buf, int buf_len)
-{	
-	int sum = 0, len = 0;
-    char *path = NULL;
-    struct file *fp = NULL;
-    loff_t pos = 0;
-#if LINUX_VERSION_CODE <= KERNEL_VERSION(5, 10, 0)
-	mm_segment_t fs;
-#endif
-	
-	AICWFDBG(LOGINFO, "%s\n", __func__);
-    path = __getname();
-    if (!path) {
-        AICWFDBG(LOGINFO, "get path fail\n");
-        return -1;
-    }
-
-	len = snprintf(path, FW_PATH_MAX_LEN_RF, "%s/%s", aic_fw_path, FW_RF_CALIB_FILE);
-	AICWFDBG(LOGINFO, "%s: path=%s\n", __func__,path);
-	
-	fp = filp_open(path, O_RDWR | O_CREAT, 0644);
-	if (IS_ERR(fp)) {
-	  AICWFDBG(LOGINFO, "fp open fial\n");
-	  __putname(path);
-	  fp = NULL;
-	  return -2;
-	}
-
-#if LINUX_VERSION_CODE <= KERNEL_VERSION(5, 10, 0)
-	fs = get_fs();
-	set_fs(KERNEL_DS);
-#endif
-	  
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 14, 0)
-	sum = kernel_write(fp, buf, buf_len, &pos);
-#else LINUX_VERSION_CODE >= KERNEL_VERSION(3, 9, 0)
-	sum = kernel_write(fp, (char *)buf, buf_len, pos);
-#endif
-	  
-#if LINUX_VERSION_CODE <= KERNEL_VERSION(5, 10, 0)
-	set_fs(fs);
-#endif
-
-	__putname(path);
-    filp_close(fp, NULL);
-	fp = NULL;
-
-    return 0;
-	  
-}
-
-int is_file_exist_rf(char* name)
-{
-    char *path = NULL;
-    struct file *fp = NULL;
-    int len;
-
-    path = __getname();
-    if (!path) {
-        AICWFDBG(LOGINFO, "%s getname fail\n", __func__);
-        return -1;
-    }
-
-    len = snprintf(path, FW_PATH_MAX_LEN_RF, "%s/%s", aic_fw_path, name);
-
-    fp = filp_open(path, O_RDONLY, 0);
-    if (IS_ERR(fp)) {
-        __putname(path);
-        fp = NULL;
-        return 0;
-    } else {
-        __putname(path);
-        filp_close(fp, NULL);
-		fp = NULL;
-        return 1;
-    }
-}
-#endif
-
 extern void get_userconfig_xtal_cap(xtal_cap_conf_t *xtal_cap);
 
 int rwnx_send_rf_calib_req(struct rwnx_hw *rwnx_hw, struct mm_set_rf_calib_cfm *cfm)
 {
-    xtal_cap_conf_t xtal_cap = {0,};
+    struct mm_set_rf_calib_req *rf_calib_req;
+	xtal_cap_conf_t xtal_cap = {0,};
     int error;
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
-	AICWFDBG(LOGINFO, "%s in,chipid=%d\n", __func__,rwnx_hw->usbdev->chipid);	
-	
-	if((rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81X2) ||(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D89X2))
-	{
-		struct mm_set_rf_calib_req_v2 *rf_calib_req;
-		struct mm_set_rf_calib_cfm_v2 cfm2;
 
-		 /* Build the MM_SET_RF_CALIB_REQ message */
-	    rf_calib_req = rwnx_msg_zalloc(MM_SET_RF_CALIB_REQ, TASK_MM, DRV_TASK_ID,
-	                                  sizeof(struct mm_set_rf_calib_req_v2));
+    /* Build the MM_SET_RF_CALIB_REQ message */
+    rf_calib_req = rwnx_msg_zalloc(MM_SET_RF_CALIB_REQ, TASK_MM, DRV_TASK_ID,
+                                  sizeof(struct mm_set_rf_calib_req));
 
-	    if (!rf_calib_req) {
-	        return -ENOMEM;
-	    }
+    if (!rf_calib_req) {
+        return -ENOMEM;
+    }
 
-	    if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8801){
-	        rf_calib_req->cal_cfg_24g = 0xbf;
-	        rf_calib_req->cal_cfg_5g = 0x3f;
-	    }else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
-	        rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DW){
-	        rf_calib_req->cal_cfg_24g = 0x0f8f;
-	        rf_calib_req->cal_cfg_5g = 0;
-	    }else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81){
-	        rf_calib_req->cal_cfg_24g = 0x0f8f;
-	        rf_calib_req->cal_cfg_5g = 0x0f0f;
-	    }else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81X2 ||
-	        rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D89X2){
-	        rf_calib_req->cal_cfg_24g = 0x0f8f;
-	        rf_calib_req->cal_cfg_5g = 0x0f0f;
-	    }
+    if(rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8801){
+        rf_calib_req->cal_cfg_24g = 0x0f8f;
+    }else{
+        rf_calib_req->cal_cfg_24g = 0xbf;
+    }
+/*	}else if(rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DC ||
+			rwnx_hw->usbdev->chipid != PRODUCT_ID_AIC8800DW){
+		rf_calib_req->cal_cfg_24g = 0xbf;
+	}*/
 
-	    rf_calib_req->param_alpha = 0x0c34c008;
-	    rf_calib_req->bt_calib_en = 0;
-	    rf_calib_req->bt_calib_param = 0x264203;
+    rf_calib_req->cal_cfg_5g = 0x3f;
+    rf_calib_req->param_alpha = 0x0c34c008;
+    rf_calib_req->bt_calib_en = 0;
+    rf_calib_req->bt_calib_param = 0x264203;
 
-	    get_userconfig_xtal_cap(&xtal_cap);
+	get_userconfig_xtal_cap(&xtal_cap);
 
-	    if (xtal_cap.enable) {
-	        AICWFDBG(LOGINFO, "user xtal cap: %d, cap_fine: %d\n", xtal_cap.xtal_cap, xtal_cap.xtal_cap_fine);
-	        rf_calib_req->xtal_cap = xtal_cap.xtal_cap;
-	        rf_calib_req->xtal_cap_fine = xtal_cap.xtal_cap_fine;
-	    } else {
-	        rf_calib_req->xtal_cap = 0;
-	        rf_calib_req->xtal_cap_fine = 0;
-	    }
-		
-#ifdef RF_WRITE_FILE
-		if(is_file_exist_rf(FW_RF_CALIB_FILE) == 1)
-		{
-			void *buffer = NULL;
-			char *path = NULL;
-			struct file *fp = NULL;
-			int size = 0, len = 0;// i = 0;
-			ssize_t rdlen = 0;
-			unsigned char decrypt[16];
-			//u32 **fw_buf =NULL; 
-			//struct kstat stat;
-		
-		
-			AICWFDBG(LOGINFO, "%s: file exist in\n", __func__);
-			path = __getname();
-			if (!path) 
-			{
-				return -1;
-			}
-			len = snprintf(path, FW_PATH_MAX_LEN_RF, "%s/%s", aic_fw_path, FW_RF_CALIB_FILE);
-			AICWFDBG(LOGINFO, "%s: path=%s\n", __func__,path);
-
-			if (len >= FW_PATH_MAX_LEN_RF) 
-			{
-				AICWFDBG(LOGERROR, "%s: %s file's path too long\n", __func__, FW_RF_CALIB_FILE);
-				__putname(path);
-				return -2;
-			}
-
-			fp = filp_open(path, O_RDONLY, 0);
-			if (IS_ERR_OR_NULL(fp)) 
-			{
-				AICWFDBG(LOGERROR, "%s: %s file failed to open\n", __func__, FW_RF_CALIB_FILE);
-				__putname(path);
-				fp = NULL;
-				return -3;
-			}
-
-			//vfs_stat(path, &stat);
-			size =(int)fp->f_inode->i_size;
-			AICWFDBG(LOGINFO, "%s: file is %d bytes\n", __func__,size);
-			buffer = vmalloc(size);
-			if (!buffer) 
-			{
-				__putname(path);
-				filp_close(fp, NULL);
-				fp = NULL;
-				return -4;
-			}
-
-		#if LINUX_VERSION_CODE > KERNEL_VERSION(4, 13, 16)
-			rdlen = kernel_read(fp, buffer, size, &fp->f_pos);
-		#else
-			rdlen = kernel_read(fp, fp->f_pos, buffer, size);
-		#endif
-			//rwnx_data_dump("cal_res.res_data",buffer,size);
-			
-			if (size != rdlen) 
-			{
-			   AICWFDBG(LOGERROR, "%s: %s file rdlen invalid %d\n", __func__, FW_RF_CALIB_FILE, (int)rdlen);
-			   __putname(path);
-			   filp_close(fp, NULL);
-			   fp = NULL;
-			   vfree(buffer);
-			   buffer = NULL;
-			   return -5;
-			}
-			
-			if (rdlen > 0) 
-			{
-			   fp->f_pos += rdlen;
-			}
-			
-			__putname(path);
-			filp_close(fp, NULL);
-			fp = NULL;
-
-			if(rdlen == sizeof(rf_calib_req->cal_res.res_data))
-			{
-				memcpy((u8 *)rf_calib_req->cal_res.res_data,buffer,rdlen);
-				//SET Demo
-				rf_calib_req->cal_res.magic_num = DRIVER_SET_WIFI_CALRES_MAGIC_NUM;
-				rf_calib_req->cal_res.info_flag = 0x4F;
-				rf_calib_req->cal_res.calib_flag = 0x00;
-				// before req, write testmode rf calib reg->cal res.res_data[], data read from file 	
-			}
-			else
-			{
-				AICWFDBG(LOGERROR, "%s: %s file rdlen %d is not equal rf_calib_req \n", __func__, FW_RF_CALIB_FILE, (int)rdlen);
-				vfree(buffer);
-				return -6;
-			}
-			vfree(buffer);
-		}
-		else
-#endif
-		{
-			AICWFDBG(LOGINFO, "%s: file not exist in\n", __func__);
-			//GET Demo
-			rf_calib_req->cal_res.magic_num = DRIVER_GET_WIFI_CALRES_MAGIC_NUM;
-			rf_calib_req->cal_res.info_flag = 0x00;
-			rf_calib_req->cal_res.calib_flag = 0x4F;
-			// after req, read mm_set_rf_calib_cfm.cal_res.res data[]
-			// save the data into file		
-		}
-		/* Send the MM_SET_RF_CALIB_REQ message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, rf_calib_req, 1, MM_SET_RF_CALIB_CFM, &cfm2);
-
-#ifdef RF_WRITE_FILE
-		if(is_file_exist_rf(FW_RF_CALIB_FILE) != 1)
-		{	
-			void *buffer = NULL;
-			int buf_len = sizeof(cfm2.cal_res.res_data);
-			
-			AICWFDBG(LOGINFO, "%s: file not exist in2,buf_len=%d\n", __func__,buf_len);
-			buffer = vmalloc(buf_len);
-			if (!buffer) 
-			{
-				return -4;
-			}
-			memcpy(buffer,cfm2.cal_res.res_data,buf_len);
-			//rwnx_data_dump("cal_res.res_data",buffer,buf_len);
-			rwnx_rf_write_file(buffer,buf_len);
-			vfree(buffer);
-		}
-#endif
-		cfm->rxgain_24g_addr	= 	cfm2.rxgain_24g_addr;
-    	cfm->rxgain_5g_addr 	= 	cfm2.rxgain_5g_addr;
-    	cfm->txgain_24g_addr 	= 	cfm2.txgain_24g_addr;
-    	cfm->txgain_5g_addr		=	cfm2.txgain_5g_addr;	
+	if (xtal_cap.enable) {
+		AICWFDBG(LOGINFO, "user xtal cap: %d, cap_fine: %d\n", xtal_cap.xtal_cap, xtal_cap.xtal_cap_fine);
+		rf_calib_req->xtal_cap = xtal_cap.xtal_cap;
+		rf_calib_req->xtal_cap_fine = xtal_cap.xtal_cap_fine;
+	} else {
+		rf_calib_req->xtal_cap = 0;
+		rf_calib_req->xtal_cap_fine = 0;
 	}
-	else
-	{
-		struct mm_set_rf_calib_req *rf_calib_req;
-	    /* Build the MM_SET_RF_CALIB_REQ message */
-	    rf_calib_req = rwnx_msg_zalloc(MM_SET_RF_CALIB_REQ, TASK_MM, DRV_TASK_ID,
-	                                  sizeof(struct mm_set_rf_calib_req));
 
-	    if (!rf_calib_req) {
-	        return -ENOMEM;
-	    }
+    /* Send the MM_SET_RF_CALIB_REQ message to UMAC FW */
+    error = rwnx_send_msg(rwnx_hw, rf_calib_req, 1, MM_SET_RF_CALIB_CFM, cfm);
 
-	    if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8801){
-	        rf_calib_req->cal_cfg_24g = 0xbf;
-	        rf_calib_req->cal_cfg_5g = 0x3f;
-	    }else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
-	        rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DW){
-	        rf_calib_req->cal_cfg_24g = 0x0f8f;
-	        rf_calib_req->cal_cfg_5g = 0;
-	    }else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81){
-	        rf_calib_req->cal_cfg_24g = 0x0f8f;
-	        rf_calib_req->cal_cfg_5g = 0x0f0f;
-	    }else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81X2 ||
-	        rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D89X2){
-	        rf_calib_req->cal_cfg_24g = 0x0f8f;
-	        rf_calib_req->cal_cfg_5g = 0x0f0f;
-	    }
-
-	    rf_calib_req->param_alpha = 0x0c34c008;
-	    rf_calib_req->bt_calib_en = 0;
-	    rf_calib_req->bt_calib_param = 0x264203;
-
-	    get_userconfig_xtal_cap(&xtal_cap);
-
-	    if (xtal_cap.enable) {
-	        AICWFDBG(LOGINFO, "user xtal cap: %d, cap_fine: %d\n", xtal_cap.xtal_cap, xtal_cap.xtal_cap_fine);
-	        rf_calib_req->xtal_cap = xtal_cap.xtal_cap;
-	        rf_calib_req->xtal_cap_fine = xtal_cap.xtal_cap_fine;
-	    } else {
-	        rf_calib_req->xtal_cap = 0;
-	        rf_calib_req->xtal_cap_fine = 0;
-	    }
-		/* Send the MM_SET_RF_CALIB_REQ message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, rf_calib_req, 1, MM_SET_RF_CALIB_CFM, cfm);
-	}
-		
     return (error);
 };
 
@@ -1560,43 +1283,66 @@ int rwnx_send_set_stack_start_req(struct rwnx_hw *rwnx_hw, u8_l on, u8_l efuse_v
     return error;
 }
 
-int rwnx_send_set_temp_comp_req(struct rwnx_hw *rwnx_hw, struct mm_set_vendor_swconfig_cfm *cfm)
+#if 0
+int rwnx_send_txop_req(struct rwnx_hw *rwnx_hw, uint16_t *txop, u8_l long_nav_en, u8_l cfe_en)
 {
-	struct mm_set_vendor_swconfig_req *req;
-	int ret;
+    struct mm_set_txop_req *req;
+    int error;
 
-	RWNX_DBG(RWNX_FN_ENTRY_STR);
-	/* Build the TEMP_COMP_SET_REQ message */
-	req = rwnx_msg_zalloc(MM_SET_VENDOR_SWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_vendor_swconfig_req));
-	if (!req) {
-		printk("%s msg_alloc fail\n", __func__);
-		return -ENOMEM;
-	}
-	req->swconfig_id = TEMP_COMP_SET_REQ;
-	req->temp_comp_set_req.enable = 1;
-	req->temp_comp_set_req.tmr_period_ms = 15 * 1000;
+    /* Build the MM_SET_TXOP_REQ message */
+    req = rwnx_msg_zalloc(MM_SET_TXOP_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_txop_req));
 
-	ret = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, cfm);
-	if (!ret)
-		printk("temp_comp status: %d\n", cfm->temp_comp_set_cfm.status);
-	else {
-		printk("%s msg_fail\n", __func__);
-		return ret;
-	}
-	return ret;
+    if (!req) {
+            return -ENOMEM;
+    }
+
+    req->txop_bk = txop[0];
+    req->txop_be = txop[1];
+    req->txop_vi = txop[2];
+    req->txop_vo = txop[3];
+    req->long_nav_en = long_nav_en;
+    req->cfe_en = cfe_en;
+
+    /* Send the MM_SET_TXOP_REQ  message to UMAC FW */
+    error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_TXOP_CFM, NULL);
+
+    return error;
 }
 
-int rwnx_send_vendor_hwconfig_req(struct rwnx_hw *rwnx_hw, uint32_t hwconfig_id, int32_t *param, int32_t *param_out)
+int rwnx_send_vendor_trx_param_req(struct rwnx_hw *rwnx_hw, uint32_t *edca, uint8_t vif_idx, uint8_t retry_cnt)
+{
+	struct mm_set_vendor_trx_param_req *req;
+	int error;
+
+	RWNX_DBG(RWNX_FN_ENTRY_STR);
+
+	/* Build the MM_SET_VENDOR_TRX_PARAM_REQ message */
+    req = rwnx_msg_zalloc(MM_SET_VENDOR_TRX_PARAM_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_vendor_trx_param_req));
+	if (!req) {
+            return -ENOMEM;
+    }
+
+	req->edca[0] = edca[0];
+	req->edca[1] = edca[1];
+	req->edca[2] =  edca[2];
+	req->edca[3] = edca[3];
+	req->vif_idx = vif_idx;
+	req->retry_cnt = retry_cnt;
+
+	/* Send the MM_SET_VENDOR_TRX_PARAM_REQ message to UMAC FW */
+    error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_TRX_PARAM_CFM, NULL);
+
+	return error;
+}
+
+#endif
+int rwnx_send_vendor_hwconfig_req(struct rwnx_hw *rwnx_hw, uint32_t hwconfig_id, uint32_t *param)
 {
 	struct mm_set_acs_txop_req *req0;
 	struct mm_set_channel_access_req *req1;
-	struct mm_set_mac_timescale_req *req2;
-	struct mm_set_cca_threshold_req *req3;
-	struct mm_set_bwmode_req *req4;
-	struct mm_set_customized_freq_req *req5;
-
-	int error = 0;
-	int i;
+    struct mm_set_mac_timescale_req *req2;
+    struct mm_set_cca_threshold_req *req3;
+    int error;
 
 	switch (hwconfig_id)
 	{
@@ -1631,13 +1377,8 @@ int rwnx_send_vendor_hwconfig_req(struct rwnx_hw *rwnx_hw, uint32_t hwconfig_id,
 		req1->rts_en = param[6];
 		req1->long_nav_en = param[7];
 		req1->cfe_en = param[8];
-		req1->rc_retry_cnt[0] = param[9];
-		req1->rc_retry_cnt[1] = param[10];
-		req1->rc_retry_cnt[2] = param[11];
-		req1->ccademod_th = param[12];
-		req1->remove_1m2m = param[13];
-		printk("set_channel_access_req:edca[]= %x %x %x %x\nvif_idx: %x, retry_cnt: %x, rts_en: %x, long_nav_en: %x, cfe_en: %x, rc_retry_cnt: %x:%x:%x, ccademod_th = %d remove_1m2m = %d\n",
-			req1->edca[0], req1->edca[1], req1->edca[2], req1->edca[3], req1->vif_idx, req1->retry_cnt, req1->rts_en, req1->long_nav_en, req1->cfe_en, req1->rc_retry_cnt[0],req1->rc_retry_cnt[1], req1->rc_retry_cnt[2], req1->ccademod_th, req1->remove_1m2m);
+		printk("set_channel_access_req:edca[]= %x %x %x %x\nvif_idx: %x, retry_cnt: %x, rts_en: %x, long_nav_en: %x, cfe_en: %x\n",
+			req1->edca[0], req1->edca[1], req1->edca[2], req1->edca[3], req1->vif_idx, req1->retry_cnt, req1->rts_en, req1->long_nav_en, req1->cfe_en);
 		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
 		error = rwnx_send_msg(rwnx_hw, req1, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
 		break;
@@ -1676,568 +1417,10 @@ int rwnx_send_vendor_hwconfig_req(struct rwnx_hw *rwnx_hw, uint32_t hwconfig_id,
 		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
 		error = rwnx_send_msg(rwnx_hw, req3, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
 		break;
-	    case BWMODE_REQ:
-		/* Build the SET_BWMODE_REQ message */
-		req4 = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_bwmode_req));
-		if (!req4)
-		    return -ENOMEM;
-		req4->hwconfig_id = hwconfig_id;
-		req4->bwmode = param[0];
-		printk("bwmode :%d\n", req4->bwmode);
-                /* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req4, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-		break;
-        case CHIP_TEMP_GET_REQ:
-		if ((rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC) ||
-		(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DW))
-		{
-		struct mm_get_chip_temp_req *req;
-		struct mm_set_vendor_hwconfig_cfm cfm = {0,};
-		/* Build the CHIP_TEMP_GET_REQ message */
-		req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_get_chip_temp_req));
-		if (!req)
-			return -ENOMEM;
-		req->hwconfig_id = hwconfig_id;
-		/* Send the MM_SET_VENDOR_HWCONFIG_REQ  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, &cfm);
-		if (!error) {
-			if (param_out) {
-				param_out[0] = (int32_t)cfm.chip_temp_cfm.degree;
-			}
-			printk("get_chip_temp degree=%d\n", cfm.chip_temp_cfm.degree);
-		} else {
-			printk("get_chip_temp err=%d\n", error);
-			}
-		}
-	case CUSTOMIZED_FREQ_REQ:
-		/* Build the CUSTOMIZED_FREQ_REQ message */
-		req5 = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_customized_freq_req));
-		if (!req5)
-		    return -ENOMEM;
-		req5->hwconfig_id = hwconfig_id;
-		for (i = 0; i < 4; i++) {
-		    req5->raw_freq[i] = param [i];
-		    req5->map_freq[i] = param [i + 4];
-		}
-		printk("customized_freq_req: raw_freq[ %d %d %d %d ], map_freq[ %d %d %d %d]\n",
-			param[0], param[1], param[2], param[3], param[4], param[5], param[6], param[7]);
-		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req5, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-
-        break;
 	    default:
 		return -ENOMEM;
 	}
     return error;
-}
-
-int rwnx_send_vendor_swconfig_req(struct rwnx_hw *rwnx_hw, uint32_t swconfig_id, int32_t *param_in, int32_t *param_out)
-{
-    struct mm_set_vendor_swconfig_req *req;
-    struct mm_set_vendor_swconfig_cfm cfm = {0,};
-    int error;
-
-    req = rwnx_msg_zalloc(MM_SET_VENDOR_SWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_vendor_swconfig_req));
-    if (!req) {
-        return -ENOMEM;
-    }
-    req->swconfig_id = swconfig_id;
-
-    switch (swconfig_id)
-    {
-        case BCN_CFG_REQ:
-            /* Build the BCN_CFG_REQ message */
-            req->bcn_cfg_req.tim_bcmc_ignored_enable = (bool_l)param_in[0];
-            printk("bcn_cfg_req: tim_bcmc_ignd=%d\n", req->bcn_cfg_req.tim_bcmc_ignored_enable);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (int32_t)cfm.bcn_cfg_cfm.tim_bcmc_ignored_status;
-                printk("status=%d\n", cfm.bcn_cfg_cfm.tim_bcmc_ignored_status);
-            }
-            break;
-
-        case TEMP_COMP_SET_REQ:
-            /* Build the TEMP_COMP_SET_REQ message */
-            req->temp_comp_set_req.enable = (u8_l)param_in[0];
-            req->temp_comp_set_req.tmr_period_ms = (u32_l)param_in[1];
-            printk("temp_comp_set_req: en=%d, tmr=%x\n",
-                req->temp_comp_set_req.enable, req->temp_comp_set_req.tmr_period_ms);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (int32_t)cfm.temp_comp_set_cfm.status;
-                printk("status=%d\n", cfm.temp_comp_set_cfm.status);
-            }
-            break;
-
-        case TEMP_COMP_GET_REQ:
-            printk("temp_comp_get_req\n");
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (int32_t)cfm.temp_comp_get_cfm.status;
-                param_out[1] = (int32_t)cfm.temp_comp_get_cfm.degree;
-                printk("status=%d, degree=%d\n",
-                    cfm.temp_comp_get_cfm.status, cfm.temp_comp_get_cfm.degree);
-            }
-            break;
-
-        case EXT_FLAGS_SET_REQ:
-            /* Build the EXT_FLAGS_SET_REQ message */
-            req->ext_flags_set_req.user_flags = (u32_l)param_in[0];
-            printk("ext_flags_set_req: flags=%x\n",
-                req->ext_flags_set_req.user_flags);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (uint32_t)cfm.ext_flags_set_cfm.user_flags;
-                printk("cfm flags=%x\n", cfm.ext_flags_set_cfm.user_flags);
-            }
-            break;
-
-        case EXT_FLAGS_GET_REQ:
-            /* Build the EXT_FLAGS_GET_REQ message */
-            printk("ext_flags_get_req\n");
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (uint32_t)cfm.ext_flags_get_cfm.user_flags;
-                printk("cfm flags=%x\n", cfm.ext_flags_get_cfm.user_flags);
-            }
-            break;
-
-        case EXT_FLAGS_MASK_SET_REQ:
-            /* Build the EXT_FLAGS_MASK_SET_REQ message */
-            req->ext_flags_mask_set_req.user_flags_mask = (u32_l)param_in[0];
-            req->ext_flags_mask_set_req.user_flags_val = (u32_l)param_in[1];
-            printk("ext_flags_mask_set_req: flags mask=0x%x, val=0x%x\n",
-                req->ext_flags_mask_set_req.user_flags_mask, req->ext_flags_mask_set_req.user_flags_val);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (uint32_t)cfm.ext_flags_mask_set_cfm.user_flags;
-                printk("cfm flags=%x\n", cfm.ext_flags_mask_set_cfm.user_flags);
-            }
-            break;
-
-        default:
-            error = -ENOMEM;
-            break;
-    }
-
-    return error;
-}
-
-int rwnx_send_vendor_hwconfig_req_x2(struct rwnx_hw *rwnx_hw, uint32_t hwconfig_id, int32_t *param, int32_t *param_out)
-{
-	struct mm_set_acs_txop_req *req0;
-	struct mm_set_channel_access_req *req1;
-	struct mm_set_mac_timescale_req *req2;
-	struct mm_set_cca_threshold_req *req3;
-	struct mm_set_bwmode_req *req4;
-
-	int error = 0;
-
-	switch (hwconfig_id)
-	{
-	    case ACS_TXOP_REQ_X2:
-		/* Build the ACS_TXOP_REQ message */
-		req0= rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_acs_txop_req) );
-		if (!req0)
-		    return -ENOMEM;
-		req0->hwconfig_id = hwconfig_id;
-		req0->txop_be = param[0];
-		req0->txop_bk = param[1];
-		req0->txop_vi = param[2];
-		req0->txop_vo = param[3];
-		AICWFDBG(LOGINFO, "set_acs_txop_req: be: %x,bk: %x,vi: %x,vo: %x\n",
-                        req0->txop_be, req0->txop_bk, req0->txop_vi, req0->txop_vo);
-		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req0, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-		break;
-
-	    case CHANNEL_ACCESS_REQ_X2:
-		/* Build the CHANNEL_ACCESS_REQ message */
-		req1 = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_channel_access_req));
-		if (!req1)
-		    return -ENOMEM;
-		req1->hwconfig_id = hwconfig_id;
-		req1->edca[0] = param[0];
-		req1->edca[1] = param[1];
-		req1->edca[2] =	param[2];
-		req1->edca[3] = param[3];
-		req1->vif_idx = param[4];
-		req1->retry_cnt = param[5];
-		req1->rts_en = param[6];
-		req1->long_nav_en = param[7];
-		req1->cfe_en = param[8];
-		req1->rc_retry_cnt[0] = param[9];
-		req1->rc_retry_cnt[1] = param[10];
-		req1->rc_retry_cnt[2] = param[11];
-		req1->ccademod_th = param[12];
-		req1->remove_1m2m = param[13];
-		AICWFDBG(LOGINFO, "set_channel_access_req:edca[]= %x %x %x %x\nvif_idx: %x, retry_cnt: %x, rts_en: %x, long_nav_en: %x, cfe_en: %x, rc_retry_cnt: %x:%x:%x, ccademod_th = %d remove_1m2m = %x\n",
-			req1->edca[0], req1->edca[1], req1->edca[2], req1->edca[3], req1->vif_idx, req1->retry_cnt, req1->rts_en, req1->long_nav_en, req1->cfe_en, req1->rc_retry_cnt[0],req1->rc_retry_cnt[1], req1->rc_retry_cnt[2], req1->ccademod_th, req1->remove_1m2m);
-		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req1, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-		break;
-
-	    case MAC_TIMESCALE_REQ_X2:
-		/* Build the MAC_TIMESCALE_REQ message */
-		req2 = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_mac_timescale_req));
-		if (!req2)
-		    return -ENOMEM;
-		req2->hwconfig_id = hwconfig_id;
-		req2->sifsA_time = param[0];
-		req2->sifsB_time = param[1];
-		req2->slot_time = param[2];
-		req2->rx_startdelay_ofdm = param[3];
-		req2->rx_startdelay_long = param[4];
-		req2->rx_startdelay_short = param[5];
-		AICWFDBG(LOGINFO, "set_mac_timescale_req:sifsA_time: %x, sifsB_time: %x, slot_time: %x, rx_startdelay ofdm:%x long %x short %x\n",
-			req2->sifsA_time, req2->sifsB_time, req2->slot_time, req2->rx_startdelay_ofdm, req2->rx_startdelay_long, req2->rx_startdelay_short);
-		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req2, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-		break;
-
-	    case CCA_THRESHOLD_REQ_X2:
-		/* Build the CCA_THRESHOLD_REQ message */
-		req3 = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_cca_threshold_req));
-		if (!req3)
-		    return -ENOMEM;
-		req3->hwconfig_id = hwconfig_id;
-	        req3->auto_cca_en = param[0];
-		req3->cca20p_rise_th = param[1];
-		req3->cca20s_rise_th = param[2];
-		req3->cca20p_fall_th = param[3];
-		req3->cca20s_fall_th = param[4];
-		AICWFDBG(LOGINFO, "cca_threshold_req: auto_cca_en:%d\ncca20p_rise_th = %d\ncca20s_rise_th = %d\ncca20p_fall_th = %d\ncca20s_fall_th = %d\n",
-			req3->auto_cca_en, req3->cca20p_rise_th, req3->cca20s_rise_th, req3->cca20p_fall_th, req3->cca20s_fall_th);
-		/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req3, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-		break;
-
-	    case BWMODE_REQ_X2:
-		/* Build the SET_BWMODE_REQ message */
-		req4 = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_bwmode_req));
-		if (!req4)
-		    return -ENOMEM;
-		req4->hwconfig_id = hwconfig_id;
-		req4->bwmode = param[0];
-		AICWFDBG(LOGINFO, "bwmode :%d\n", req4->bwmode);
-                /* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-		error = rwnx_send_msg(rwnx_hw, req4, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-		break;
-        case CHIP_TEMP_GET_REQ_X2:
-        //if ((rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC) ||
-        //    (rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DW))
-        {
-            struct mm_get_chip_temp_req *req;
-            struct mm_set_vendor_hwconfig_cfm cfm = {0,};
-            /* Build the CHIP_TEMP_GET_REQ message */
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_get_chip_temp_req));
-            if (!req)
-                return -ENOMEM;
-            req->hwconfig_id = hwconfig_id;
-            /* Send the MM_SET_VENDOR_HWCONFIG_REQ  message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, &cfm);
-            if (!error) {
-                if (param_out) {
-                    param_out[0] = (int32_t)cfm.chip_temp_cfm.degree;
-                }
-                AICWFDBG(LOGINFO, "get_chip_temp degree=%d\n", cfm.chip_temp_cfm.degree);
-            } else {
-                AICWFDBG(LOGERROR, "get_chip_temp err=%d\n", error);
-            }
-        }
-        break;
-
-        case STBC_MCS_SET_REQ_X2:
-        {
-            struct mm_get_stbc_msc_req *req;
-
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_get_stbc_msc_req));
-            if (!req)
-                return -ENOMEM;
-            req->hwconfig_id = hwconfig_id;
-            req->enable = (u8)param[0];
-            req->mcs_thresh = (u8)param[1];
-
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set_stbc_err =%d\n", error);
-            }
-        }
-        break;
-        case MAX_AGG_TX_CNT_REQ_X2:
-        {
-            struct mm_set_max_tx_agg_cnt_req *req;
-
-            if((u8)param[0] > 1 || (u8)param[1] > 11) {
-                AICWFDBG(LOGERROR, "hwvendor max_agg_cnt param error:%x,%x\n", (u8)param[0], (u8)param[1]);
-                break;
-            }
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_max_tx_agg_cnt_req));
-            if (!req)
-                return -ENOMEM;
-
-            req->hwconfig_id = hwconfig_id;
-            req->enale = (u8)param[0];
-            req->mcs_thresh = (u8)param[1];
-            req->max_agg_cnt[0] = (u8)param[2];
-            req->max_agg_cnt[1] = (u8)param[3];
-            req->max_agg_cnt[2] = (u8)param[4];
-            req->max_agg_cnt[3] = (u8)param[5];
-
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set agg max cnt err=%d\n", error);
-            }
-            AICWFDBG(LOGINFO, "hwvendor max_aggr_cnt:en=%d, mcs_thresh=%d, 0x%x, 0x%x, 0x%x, 0x%x\n", req->enale, req->mcs_thresh, req->max_agg_cnt[0],
-                                            req->max_agg_cnt[1], req->max_agg_cnt[2], req->max_agg_cnt[3]);
-        }
-        break;
-        case MAX_BW_MCS_THRESH_SET_REQ_X2:
-        {
-            struct mm_set_max_bw_mcs_thresh_req *req;
-            if((u8)param[0] > 1 || (u8)param[1] > 11) {
-                AICWFDBG(LOGERROR, "hwvendor max_bw_mcs param error:%x,%x\n", (u8)param[0], (u8)param[1]);
-                break;
-            }
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_max_bw_mcs_thresh_req));
-            if (!req)
-                return -ENOMEM;
-
-            req->hwconfig_id = hwconfig_id;
-            req->enale = (u8)param[0];
-            req->max_bw_mcs_thresh = (u8)param[1];
-
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set max_bw_mcs err=%d\n", error);
-            }
-            AICWFDBG(LOGINFO, "set max_bw_mcs: enable=%d, thresh=%d\n", (u8)param[0], (u8)param[1]);
-        }
-        break;
-        case DCM_FORCE_EN_REQ_X2:
-        {
-           struct mm_set_dcm_force_en_req *req;
-           req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_dcm_force_en_req));
-            if (!req)
-                return -ENOMEM;
-
-            req->hwconfig_id = hwconfig_id;
-            req->enable = (u8)param[0];
-
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set dcm_force_en err=%d\n", error);
-            }
-            AICWFDBG(LOGINFO, "set dcm_force_en: enable=%d\n", (u8)param[0]);
-        }
-        break;
-        case AUTO_CCA_EN_REQ_X2:
-        {
-            struct mm_set_auto_cca_en_req *req;
-
-            if((u8)param[0] > 1 || (int8_t)param[1] > 0 || (u8)param[2] > 1 || (int8_t)param[3]>0) {
-                AICWFDBG(LOGERROR, "hwvendor auto_cca_en param error:%x,%d,%x,%d\n", (u8)param[0], (int8_t)param[1],
-                                                                               (u8)param[2], (int8_t)param[3]);
-                break;
-            }
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_auto_cca_en_req));
-            if (!req)
-                return -ENOMEM;
-
-            req->hwconfig_id = hwconfig_id;
-            req->enable = (u8)param[0];
-            req->max_cca_thresh = (int8_t)param[1];
-            req->default_cca_set = (u8)param[2];
-            req->default_cca_thresh = (int8_t)param[3];
-
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set auto cca en err=%d\n", error);
-            }
-            AICWFDBG(LOGINFO, "set auto cca en: enable=%d, thresh=%d, default_set=%d, default_thresh=%d\n",
-                                    (u8)param[0], (int8_t)param[1], (u8)param[2], (int8_t)param[3]);
-        }
-        break;
-        case NSS_1T2R_REQ_X2:
-        {
-            struct mm_set_nss_1t2r_req *req;
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_nss_1t2r_req));
-            if (!req)
-                return -ENOMEM;
-
-            req->hwconfig_id = hwconfig_id;
-            req->enable = (u8)param[0];
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set nss 1t2r err=%d\n", error);
-            }
-            AICWFDBG(LOGINFO, "set nss 1t2r: enable=%d\n", (u8)param[0]);
-        }
-        break;
-	    case ON_AIR_DUTY_CYCLE_REQ_X2:
-        {
-            struct mm_set_on_air_duty_cycle_req *req;
-            if((u8)param[1]<1 || (u8)param[1] > 100) {
-                AICWFDBG(LOGERROR, "hwvendor on_air_duty_cycle param error:%x,%x\n", (u8)param[0], (u8)param[1]);
-                break;
-            }
-            req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_on_air_duty_cycle_req));
-            if (!req)
-                return -ENOMEM;
-
-            req->hwconfig_id = hwconfig_id;
-            req->enable = (u8)param[0];
-            req->percent = (u8)param[1];
-
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-            if (error) {
-                AICWFDBG(LOGERROR, "set on_air duty cycle err=%d\n", error);
-            }
-            AICWFDBG(LOGINFO, "set on_air duty cycle: enable=%d, percent=%d\n", (u8)param[0], (u8)param[1]);
-        }
-        break;
-	    default:
-		return -ENOMEM;
-	}
-    return error;
-}
-
-int rwnx_send_vendor_swconfig_req_x2(struct rwnx_hw *rwnx_hw, uint32_t swconfig_id, int32_t *param_in, int32_t *param_out)
-{
-    struct mm_set_vendor_swconfig_req *req;
-    struct mm_set_vendor_swconfig_cfm cfm = {0,};
-    int error;
-
-    req = rwnx_msg_zalloc(MM_SET_VENDOR_SWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_vendor_swconfig_req));
-    if (!req) {
-        return -ENOMEM;
-    }
-    req->swconfig_id = swconfig_id;
-
-    switch (swconfig_id)
-    {
-        case BCN_CFG_REQ_X2:
-            /* Build the BCN_CFG_REQ message */
-            req->bcn_cfg_req.tim_bcmc_ignored_enable = (bool_l)param_in[0];
-            AICWFDBG(LOGINFO, "bcn_cfg_req: tim_bcmc_ignd=%d\n", req->bcn_cfg_req.tim_bcmc_ignored_enable);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (int32_t)cfm.bcn_cfg_cfm.tim_bcmc_ignored_status;
-                AICWFDBG(LOGINFO, "status=%d\n", cfm.bcn_cfg_cfm.tim_bcmc_ignored_status);
-            }
-            break;
-
-        case TEMP_COMP_SET_REQ_X2:
-            /* Build the TEMP_COMP_SET_REQ message */
-            req->temp_comp_set_req.enable = (u8_l)param_in[0];
-            req->temp_comp_set_req.tmr_period_ms = (u32_l)param_in[1];
-            AICWFDBG(LOGINFO, "temp_comp_set_req: en=%d, tmr=%x\n",
-                req->temp_comp_set_req.enable, req->temp_comp_set_req.tmr_period_ms);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (int32_t)cfm.temp_comp_set_cfm.status;
-                AICWFDBG(LOGINFO, "status=%d\n", cfm.temp_comp_set_cfm.status);
-            }
-            break;
-
-        case TEMP_COMP_GET_REQ_X2:
-            AICWFDBG(LOGTRACE, "temp_comp_get_req\n");
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (int32_t)cfm.temp_comp_get_cfm.status;
-                param_out[1] = (int32_t)cfm.temp_comp_get_cfm.degree;
-                AICWFDBG(LOGINFO, "status=%d, degree=%d\n",
-                    cfm.temp_comp_get_cfm.status, cfm.temp_comp_get_cfm.degree);
-            }
-            break;
-
-        case EXT_FLAGS_SET_REQ_X2:
-            /* Build the EXT_FLAGS_SET_REQ message */
-            req->ext_flags_set_req.user_flags = (u32_l)param_in[0];
-            AICWFDBG(LOGINFO, "ext_flags_set_req: flags=%x\n",
-                req->ext_flags_set_req.user_flags);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (uint32_t)cfm.ext_flags_set_cfm.user_flags;
-                AICWFDBG(LOGINFO, "cfm flags=%x\n", cfm.ext_flags_set_cfm.user_flags);
-            }
-            break;
-
-        case EXT_FLAGS_GET_REQ_X2:
-            /* Build the EXT_FLAGS_GET_REQ message */
-            AICWFDBG(LOGTRACE, "ext_flags_get_req\n");
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (uint32_t)cfm.ext_flags_get_cfm.user_flags;
-                AICWFDBG(LOGINFO, "cfm flags=%x\n", cfm.ext_flags_get_cfm.user_flags);
-            }
-            break;
-
-        case EXT_FLAGS_MASK_SET_REQ_X2:
-            /* Build the EXT_FLAGS_MASK_SET_REQ message */
-            req->ext_flags_mask_set_req.user_flags_mask = (u32_l)param_in[0];
-            req->ext_flags_mask_set_req.user_flags_val = (u32_l)param_in[1];
-            AICWFDBG(LOGINFO, "ext_flags_mask_set_req: flags mask=0x%x, val=0x%x\n",
-                req->ext_flags_mask_set_req.user_flags_mask, req->ext_flags_mask_set_req.user_flags_val);
-            /* Send the MM_SET_VENDOR_SWCONFIG_REQ message to UMAC FW */
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if (!error) {
-                param_out[0] = (uint32_t)cfm.ext_flags_mask_set_cfm.user_flags;
-                AICWFDBG(LOGINFO, "cfm flags=%x\n", cfm.ext_flags_mask_set_cfm.user_flags);
-            }
-            break;
-        case TWO_ANT_RSSI_GET_REQ_X2:
-            AICWFDBG(LOGINFO, "get 2 ant rssi:\n");
-            error = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, &cfm);
-            if(error) {
-                AICWFDBG(LOGINFO, "get 2 ant rssi fail\n");
-            } else
-                param_out[0] = *((u32 *)&cfm + 1);
-            break;
-        default:
-            error = -ENOMEM;
-            break;
-    }
-
-    return error;
-}
-
-
-int rwnx_send_mask_set_ext_flags_req(struct rwnx_hw *rwnx_hw, uint32_t flags_mask, uint32_t flags_val, struct mm_set_vendor_swconfig_cfm *cfm)
-{
-    struct mm_set_vendor_swconfig_req *req;
-    int ret;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-    /* Build the REQ message */
-    req = rwnx_msg_zalloc(MM_SET_VENDOR_SWCONFIG_REQ, TASK_MM, DRV_TASK_ID, sizeof(struct mm_set_vendor_swconfig_req));
-    if (!req) {
-        AICWFDBG(LOGERROR, "%s msg_alloc fail\n", __func__);
-        return -ENOMEM;
-    }
-    req->swconfig_id = EXT_FLAGS_MASK_SET_REQ;
-    req->ext_flags_mask_set_req.user_flags_mask = (u32_l)flags_mask;
-    req->ext_flags_mask_set_req.user_flags_val = (u32_l)flags_val;
-
-    ret = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_SWCONFIG_CFM, cfm);
-    if (!ret) {
-        AICWFDBG(LOGINFO, "curr ext_flags=%x\n", cfm->ext_flags_mask_set_cfm.user_flags);
-    } else {
-        AICWFDBG(LOGERROR, "%s send_msg_fail\n", __func__);
-        return ret;
-    }
-    return ret;
 }
 
 int rwnx_send_get_fw_version_req(struct rwnx_hw *rwnx_hw, struct mm_get_fw_version_cfm *cfm)
@@ -2330,7 +1513,7 @@ int rwnx_send_txpwr_lvl_req(struct rwnx_hw *rwnx_hw)
 
     txpwr_lvl_v2 = &txpwr_lvl_v2_tmp;
     txpwr_loss = &txpwr_loss_tmp;
-    txpwr_loss->loss_enable_2g4 = 0;
+    txpwr_loss->loss_enable = 0;
 
     get_userconfig_txpwr_lvl_v2_in_fdrv(txpwr_lvl_v2);
     get_userconfig_txpwr_loss(txpwr_loss);
@@ -2374,18 +1557,16 @@ int rwnx_send_txpwr_lvl_req(struct rwnx_hw *rwnx_hw)
         AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs10_2g4:%d\r\n",   __func__, txpwr_lvl_v2->pwrlvl_11ax_2g4[10]);
         AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs11_2g4:%d\r\n",   __func__, txpwr_lvl_v2->pwrlvl_11ax_2g4[11]);
 
-		if (txpwr_loss->loss_enable_2g4 == 1) {
-			AICWFDBG(LOGINFO, "%s:loss_value_2g4: %d\r\n", __func__,
-				 txpwr_loss->loss_value_2g4);
+    if (txpwr_loss->loss_enable == 1) {
+        AICWFDBG(LOGINFO, "%s:loss_value:%d\r\n", __func__, txpwr_loss->loss_value);
 
-			for (i = 0; i <= 11; i++)
-				txpwr_lvl_v2->pwrlvl_11b_11ag_2g4[i] -= txpwr_loss->loss_value_2g4;
-			for (i = 0; i <= 9; i++)
-				txpwr_lvl_v2->pwrlvl_11n_11ac_2g4[i] -= txpwr_loss->loss_value_2g4;
-			for (i = 0; i <= 11; i++)
-				txpwr_lvl_v2->pwrlvl_11ax_2g4[i] -= txpwr_loss->loss_value_2g4;
-		}
-
+        for (i = 0; i <= 11; i++)
+            txpwr_lvl_v2->pwrlvl_11b_11ag_2g4[i] += txpwr_loss->loss_value;
+        for (i = 0; i <= 9; i++)
+            txpwr_lvl_v2->pwrlvl_11n_11ac_2g4[i] += txpwr_loss->loss_value;
+        for (i = 0; i <= 11; i++)
+            txpwr_lvl_v2->pwrlvl_11ax_2g4[i] += txpwr_loss->loss_value;
+    }
         if ((testmode == 0) && (chip_sub_id == 0)) {
             txpwr_lvl_req->txpwr_lvl.enable         = txpwr_lvl_v2->enable;
             txpwr_lvl_req->txpwr_lvl.dsss           = txpwr_lvl_v2->pwrlvl_11b_11ag_2g4[3]; // 11M
@@ -2408,350 +1589,6 @@ int rwnx_send_txpwr_lvl_req(struct rwnx_hw *rwnx_hw)
     }
 }
 
-int rwnx_send_txpwr_lvl_v3_req(struct rwnx_hw *rwnx_hw)
-{
-    struct mm_set_txpwr_lvl_req *txpwr_lvl_req;
-    txpwr_lvl_conf_v3_t txpwr_lvl_v3_tmp;
-    txpwr_lvl_conf_v3_t *txpwr_lvl_v3;
-	txpwr_loss_conf_t txpwr_loss_tmp;
-	txpwr_loss_conf_t *txpwr_loss;
-    int error;
-	int i;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    /* Build the MM_SET_TXPWR_LVL_REQ message */
-    txpwr_lvl_req = rwnx_msg_zalloc(MM_SET_TXPWR_IDX_LVL_REQ, TASK_MM, DRV_TASK_ID,
-                                  sizeof(struct mm_set_txpwr_lvl_req));
-
-    if (!txpwr_lvl_req) {
-        return -ENOMEM;
-    }
-
-	txpwr_lvl_v3 = &txpwr_lvl_v3_tmp;
-	txpwr_loss = &txpwr_loss_tmp;
-	txpwr_loss->loss_enable_2g4 = 0;
-	txpwr_loss->loss_enable_5g = 0;
-
-	get_userconfig_txpwr_lvl_v3_in_fdrv(txpwr_lvl_v3);
-	get_userconfig_txpwr_loss(txpwr_loss);
-
-	if (txpwr_loss->loss_enable_2g4 == 1) {
-		AICWFDBG(LOGINFO, "%s:loss_value_2g4: %d\r\n", __func__,
-				 txpwr_loss->loss_value_2g4);
-
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[i] -= txpwr_loss->loss_value_2g4;
-		for (i = 0; i <= 9; i++)
-			txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[i] -= txpwr_loss->loss_value_2g4;
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v3->pwrlvl_11ax_2g4[i] -= txpwr_loss->loss_value_2g4;
-	}
-
-	if (txpwr_loss->loss_enable_5g == 1) {
-		AICWFDBG(LOGINFO, "%s:loss_value_5g: %d\r\n", __func__,
-				 txpwr_loss->loss_value_5g);
-
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v3->pwrlvl_11a_5g[i] -= txpwr_loss->loss_value_5g;
-		for (i = 0; i <= 9; i++)
-			txpwr_lvl_v3->pwrlvl_11n_11ac_5g[i] -= txpwr_loss->loss_value_5g;
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v3->pwrlvl_11ax_5g[i] -= txpwr_loss->loss_value_5g;
-	}
-
-
-    if (txpwr_lvl_v3->enable == 0) {
-        rwnx_msg_free(rwnx_hw, txpwr_lvl_req);
-        return 0;
-    } else {
-        AICWFDBG(LOGINFO, "%s:enable:%d\r\n",               __func__, txpwr_lvl_v3->enable);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_1m_2g4:%d\r\n",  __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_2m_2g4:%d\r\n",  __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_5m5_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_11m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_6m_2g4:%d\r\n",  __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_9m_2g4:%d\r\n",  __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_12m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_18m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_24m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_36m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_48m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_54m_2g4:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11b_11ag_2g4[11]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs0_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs1_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs2_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs3_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs4_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs5_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs6_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs7_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs8_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs9_2g4:%d\r\n",__func__, txpwr_lvl_v3->pwrlvl_11n_11ac_2g4[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs0_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs1_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs2_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs3_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs4_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs5_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs6_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs7_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs8_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs9_2g4:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs10_2g4:%d\r\n",   __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs11_2g4:%d\r\n",   __func__, txpwr_lvl_v3->pwrlvl_11ax_2g4[11]);
-
-        AICWFDBG(LOGINFO, "%s:lvl_11a_1m_5g:%d\r\n",        __func__, txpwr_lvl_v3->pwrlvl_11a_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_2m_5g:%d\r\n",        __func__, txpwr_lvl_v3->pwrlvl_11a_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_5m5_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_11m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_6m_5g:%d\r\n",        __func__, txpwr_lvl_v3->pwrlvl_11a_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_9m_5g:%d\r\n",        __func__, txpwr_lvl_v3->pwrlvl_11a_5g[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_12m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_18m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_24m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_36m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_48m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_54m_5g:%d\r\n",       __func__, txpwr_lvl_v3->pwrlvl_11a_5g[11]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs0_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs1_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs2_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs3_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs4_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs5_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs6_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs7_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs8_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs9_5g:%d\r\n", __func__, txpwr_lvl_v3->pwrlvl_11n_11ac_5g[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs0_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs1_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs2_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs3_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs4_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs5_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs6_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs7_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs8_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs9_5g:%d\r\n",     __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs10_5g:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs11_5g:%d\r\n",    __func__, txpwr_lvl_v3->pwrlvl_11ax_5g[11]);
-
-        txpwr_lvl_req->txpwr_lvl_v3  = *txpwr_lvl_v3;
-
-        /* Send the MM_SET_TXPWR_LVL_REQ message to UMAC FW */
-        error = rwnx_send_msg(rwnx_hw, txpwr_lvl_req, 1, MM_SET_TXPWR_IDX_LVL_CFM, NULL);
-
-        return (error);
-    }
-}
-
-int rwnx_send_txpwr_lvl_v4_req(struct rwnx_hw *rwnx_hw)
-{
-    struct mm_set_txpwr_lvl_req *txpwr_lvl_req;
-    txpwr_lvl_conf_v4_t txpwr_lvl_v4_tmp;
-    txpwr_lvl_conf_v4_t *txpwr_lvl_v4;
-	txpwr_loss_conf_t txpwr_loss_tmp;
-    txpwr_loss_conf_t *txpwr_loss;
-    int error;
-	int i;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    /* Build the MM_SET_TXPWR_LVL_REQ message */
-    txpwr_lvl_req = rwnx_msg_zalloc(MM_SET_TXPWR_IDX_LVL_REQ, TASK_MM, DRV_TASK_ID,
-                                  sizeof(struct mm_set_txpwr_lvl_req));
-
-    if (!txpwr_lvl_req) {
-        return -ENOMEM;
-    }
-
-    txpwr_lvl_v4 = &txpwr_lvl_v4_tmp;
-    txpwr_loss = &txpwr_loss_tmp;
-    txpwr_loss->loss_enable_2g4 = 0;
-    txpwr_loss->loss_enable_5g = 0;
-
-    get_userconfig_txpwr_lvl_v4_in_fdrv(txpwr_lvl_v4);
-    get_userconfig_txpwr_loss(txpwr_loss);
-
-	if (txpwr_loss->loss_enable_2g4 == 1) {
-		AICWFDBG(LOGINFO, "%s:loss_value_2g4: %d\r\n", __func__,
-				 txpwr_loss->loss_value_2g4);
-
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[i] -= txpwr_loss->loss_value_2g4;
-		for (i = 0; i <= 9; i++)
-			txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[i] -= txpwr_loss->loss_value_2g4;
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v4->pwrlvl_11ax_2g4[i] -= txpwr_loss->loss_value_2g4;
-	}
-
-	if (txpwr_loss->loss_enable_5g == 1) {
-		AICWFDBG(LOGINFO, "%s:loss_value_5g: %d\r\n", __func__,
-				 txpwr_loss->loss_value_5g);
-
-		for (i = 0; i <= 7; i++)
-			txpwr_lvl_v4->pwrlvl_11a_5g[i] -= txpwr_loss->loss_value_5g;
-		for (i = 0; i <= 9; i++)
-			txpwr_lvl_v4->pwrlvl_11n_11ac_5g[i] -= txpwr_loss->loss_value_5g;
-		for (i = 0; i <= 11; i++)
-			txpwr_lvl_v4->pwrlvl_11ax_5g[i] -= txpwr_loss->loss_value_5g;
-	}
-
-
-    if (txpwr_lvl_v4->enable == 0) {
-        rwnx_msg_free(rwnx_hw, txpwr_lvl_req);
-        return 0;
-    } else {
-        AICWFDBG(LOGINFO, "%s:enable:%d\r\n",               __func__, txpwr_lvl_v4->enable);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_1m_2g4:%d\r\n",  __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_2m_2g4:%d\r\n",  __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_5m5_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_11m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_6m_2g4:%d\r\n",  __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_9m_2g4:%d\r\n",  __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_12m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_18m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_24m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_36m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_48m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11b_11ag_54m_2g4:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11b_11ag_2g4[11]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs0_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs1_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs2_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs3_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs4_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs5_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs6_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs7_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs8_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs9_2g4:%d\r\n",__func__, txpwr_lvl_v4->pwrlvl_11n_11ac_2g4[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs0_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs1_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs2_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs3_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs4_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs5_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs6_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs7_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs8_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs9_2g4:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs10_2g4:%d\r\n",   __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs11_2g4:%d\r\n",   __func__, txpwr_lvl_v4->pwrlvl_11ax_2g4[11]);
-
-        AICWFDBG(LOGINFO, "%s:lvl_11a_6m_5g:%d\r\n",        __func__, txpwr_lvl_v4->pwrlvl_11a_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_9m_5g:%d\r\n",        __func__, txpwr_lvl_v4->pwrlvl_11a_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_12m_5g:%d\r\n",       __func__, txpwr_lvl_v4->pwrlvl_11a_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_18m_5g:%d\r\n",       __func__, txpwr_lvl_v4->pwrlvl_11a_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_24m_5g:%d\r\n",       __func__, txpwr_lvl_v4->pwrlvl_11a_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_36m_5g:%d\r\n",       __func__, txpwr_lvl_v4->pwrlvl_11a_5g[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_48m_5g:%d\r\n",       __func__, txpwr_lvl_v4->pwrlvl_11a_5g[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11a_54m_5g:%d\r\n",       __func__, txpwr_lvl_v4->pwrlvl_11a_5g[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs0_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs1_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs2_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs3_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs4_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs5_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs6_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs7_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs8_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11n_11ac_mcs9_5g:%d\r\n", __func__, txpwr_lvl_v4->pwrlvl_11n_11ac_5g[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs0_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs1_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs2_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs3_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs4_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs5_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[5]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs6_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[6]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs7_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[7]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs8_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[8]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs9_5g:%d\r\n",     __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[9]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs10_5g:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[10]);
-        AICWFDBG(LOGINFO, "%s:lvl_11ax_mcs11_5g:%d\r\n",    __func__, txpwr_lvl_v4->pwrlvl_11ax_5g[11]);
-
-        txpwr_lvl_req->txpwr_lvl_v4  = *txpwr_lvl_v4;
-
-        /* Send the MM_SET_TXPWR_LVL_REQ message to UMAC FW */
-        error = rwnx_send_msg(rwnx_hw, txpwr_lvl_req, 1, MM_SET_TXPWR_IDX_LVL_CFM, NULL);
-
-        return (error);
-    }
-}
-
-#ifdef CONFIG_DYNAMIC_PERPWR
-int rwnx_send_txpwr_per_sta_req(struct rwnx_hw *rwnx_hw, struct rwnx_sta *sta)
-{
-	struct mm_set_txpwr_lvl_per_sta_req *req;
-	int ret;
-
-	RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-	req = rwnx_msg_zalloc(MM_SET_TXPWR_PER_STA_REQ, TASK_MM, DRV_TASK_ID,
-							sizeof(struct mm_set_txpwr_lvl_per_sta_req));
-	if (!req) {
-		AICWFDBG(LOGERROR, "%s msg alloc fail\n", __func__);
-		return -ENOMEM;
-	}
-
-	AICWFDBG(LOGINFO, "sta_idx: %d, per_pwrloss: %d\r\n", sta->sta_idx, sta->per_pwrloss);
-
-	req->sta_idx = sta->sta_idx;
-	req->tx_pwr_offset = sta->per_pwrloss;
-
-	AICWFDBG(LOGDEBUG, "per_pwrloss: %d\n", req->tx_pwr_offset);
-
-	ret = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_TXPWR_PER_STA_CFM, NULL);
-
-	return ret;
-}
-
-#endif
-
-int rwnx_send_txpwr_lvl_adj_req(struct rwnx_hw *rwnx_hw)
-{
-    struct mm_set_txpwr_lvl_adj_req *txpwr_lvl_adj_req;
-    txpwr_lvl_adj_conf_t txpwr_lvl_adj_tmp;
-    txpwr_lvl_adj_conf_t *txpwr_lvl_adj;
-    int error;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    /* Build the MM_SET_TXPWR_LVL_REQ message */
-    txpwr_lvl_adj_req = rwnx_msg_zalloc(MM_SET_TXPWR_LVL_ADJ_REQ, TASK_MM, DRV_TASK_ID,
-                                  sizeof(struct mm_set_txpwr_lvl_adj_req));
-
-    if (!txpwr_lvl_adj_req) {
-        return -ENOMEM;
-    }
-
-    txpwr_lvl_adj = &txpwr_lvl_adj_tmp;
-
-    get_userconfig_txpwr_lvl_adj_in_fdrv(txpwr_lvl_adj);
-
-    if (txpwr_lvl_adj->enable == 0) {
-        rwnx_msg_free(rwnx_hw, txpwr_lvl_adj_req);
-        return 0;
-    } else {
-        AICWFDBG(LOGINFO, "%s:enable:%d\r\n",                   __func__, txpwr_lvl_adj->enable);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_2g4_chan_1_4:%d\r\n",     __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_2g4[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_2g4_chan_5_9:%d\r\n",     __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_2g4[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_2g4_chan_10_13:%d\r\n",   __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_2g4[2]);
-
-        AICWFDBG(LOGINFO, "%s:lvl_adj_5g_chan_42:%d\r\n",       __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_5g[0]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_5g_chan_58:%d\r\n",       __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_5g[1]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_5g_chan_106:%d\r\n",      __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_5g[2]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_5g_chan_122:%d\r\n",      __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_5g[3]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_5g_chan_138:%d\r\n",      __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_5g[4]);
-        AICWFDBG(LOGINFO, "%s:lvl_adj_5g_chan_155:%d\r\n",      __func__, txpwr_lvl_adj->pwrlvl_adj_tbl_5g[5]);
-
-        txpwr_lvl_adj_req->txpwr_lvl_adj  = *txpwr_lvl_adj;
-
-        /* Send the MM_SET_TXPWR_LVL_REQ message to UMAC FW */
-        error = rwnx_send_msg(rwnx_hw, txpwr_lvl_adj_req, 1, MM_SET_TXPWR_LVL_ADJ_CFM, NULL);
-
-        return (error);
-    }
-}
 
 extern void get_userconfig_txpwr_ofst(txpwr_ofst_conf_t *txpwr_ofst);
 
@@ -2783,7 +1620,7 @@ int rwnx_send_txpwr_ofst_req(struct rwnx_hw *rwnx_hw)
 	if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8801){
 		get_userconfig_txpwr_ofst(txpwr_ofst);
 	}else if(rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DC ||
-		rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DW){
+			rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800DW){
 		get_userconfig_txpwr_ofst_in_fdrv(txpwr_ofst);
 	}
 	if(txpwr_ofst->enable){
@@ -2803,121 +1640,6 @@ int rwnx_send_txpwr_ofst_req(struct rwnx_hw *rwnx_hw)
 		AICWFDBG(LOGINFO, "%s:Do not use txpwr_ofst\r\n", __func__);
 		rwnx_msg_free(rwnx_hw, txpwr_ofst_req);
 	}
-
-    return (error);
-}
-
-int rwnx_send_txpwr_ofst2x_req(struct rwnx_hw *rwnx_hw)
-{
-    struct mm_set_txpwr_ofst_req *txpwr_ofst_req;
-    txpwr_ofst2x_conf_t *txpwr_ofst2x;
-    int error = 0;
-    int type, ch_grp;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    /* Build the MM_SET_TXPWR_OFST_REQ message */
-    txpwr_ofst_req = rwnx_msg_zalloc(MM_SET_TXPWR_OFST_REQ, TASK_MM, DRV_TASK_ID,
-                                  sizeof(struct mm_set_txpwr_ofst_req));
-
-    if (!txpwr_ofst_req) {
-        return -ENOMEM;
-    }
-
-    txpwr_ofst2x = &txpwr_ofst_req->txpwr_ofst2x;
-    txpwr_ofst2x->enable = 0;
-    for (type = 0; type < 3; type++) {
-        for (ch_grp = 0; ch_grp < 6; ch_grp++) {
-            if (ch_grp < 3) {
-                txpwr_ofst2x->pwrofst2x_tbl_2g4[type][ch_grp] = 0;
-            }
-            txpwr_ofst2x->pwrofst2x_tbl_5g[type][ch_grp] = 0;
-        }
-    }
-    if (rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81){
-        get_userconfig_txpwr_ofst2x_in_fdrv(txpwr_ofst2x);
-    } else if (rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D81X2 ||
-        rwnx_hw->usbdev->chipid == PRODUCT_ID_AIC8800D89X2){
-        get_userconfig_txpwr_ofst2x_in_fdrv(txpwr_ofst2x);
-    }
-    if (txpwr_ofst2x->enable){
-        AICWFDBG(LOGINFO, "%s:enable:%d\r\n", __func__, txpwr_ofst2x->enable);
-        AICWFDBG(LOGINFO, "pwrofst2x 2.4g: [0]:11b, [1]:ofdm_highrate, [2]:ofdm_lowrate\n"
-            "  chan=" "\t1-4" "\t5-9" "\t10-13");
-        for (type = 0; type < 3; type++) {
-            AICWFDBG(LOGINFO, "\n  [%d] =", type);
-            for (ch_grp = 0; ch_grp < 3; ch_grp++) {
-                AICWFDBG(LOGINFO, "\t%d", txpwr_ofst2x->pwrofst2x_tbl_2g4[type][ch_grp]);
-            }
-        }
-        AICWFDBG(LOGINFO, "\npwrofst2x 5g: [0]:ofdm_lowrate, [1]:ofdm_highrate, [2]:ofdm_midrate\n"
-            "  chan=" "\t36-50" "\t51-64" "\t98-114" "\t115-130" "\t131-146" "\t147-166");
-        for (type = 0; type < 3; type++) {
-            AICWFDBG(LOGINFO, "\n  [%d] =", type);
-            for (ch_grp = 0; ch_grp < 6; ch_grp++) {
-                AICWFDBG(LOGINFO, "\t%d", txpwr_ofst2x->pwrofst2x_tbl_5g[type][ch_grp]);
-            }
-        }
-        AICWFDBG(LOGINFO, "\n");
-
-        /* Send the MM_SET_TXPWR_OFST_REQ message to UMAC FW */
-        error = rwnx_send_msg(rwnx_hw, txpwr_ofst_req, 1, MM_SET_TXPWR_OFST_CFM, NULL);
-    }else{
-        AICWFDBG(LOGINFO, "%s:Do not use txpwr_ofst2x\r\n", __func__);
-        rwnx_msg_free(rwnx_hw, txpwr_ofst_req);
-    }
-
-    return (error);
-}
-
-int rwnx_send_txpwr_ofst2x_v2_req(struct rwnx_hw *rwnx_hw)
-{
-    struct mm_set_txpwr_ofst_req *txpwr_ofst_req;
-    txpwr_ofst2x_conf_v2_t *txpwr_ofst2x_v2;
-    int error = 0;
-    int type, ch_grp;
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    /* Build the MM_SET_TXPWR_OFST_REQ message */
-    txpwr_ofst_req = rwnx_msg_zalloc(MM_SET_TXPWR_OFST_REQ, TASK_MM, DRV_TASK_ID,
-                                  sizeof(struct mm_set_txpwr_ofst_req));
-
-    if (!txpwr_ofst_req) {
-        return -ENOMEM;
-    }
-
-    txpwr_ofst2x_v2 = &txpwr_ofst_req->txpwr_ofst2x_v2;
-    txpwr_ofst2x_v2->enable = 0;
-
-	get_userconfig_txpwr_ofst2x_v2_in_fdrv(txpwr_ofst2x_v2);
-
-    if (txpwr_ofst2x_v2->enable){
-        AICWFDBG(LOGINFO, "%s:enable:%d\r\n", __func__, txpwr_ofst2x_v2->enable);
-        AICWFDBG(LOGINFO, "pwrofst2x 2.4g(ant0/ant1): [0]:11b, [1]:ofdm_highrate\n"
-            "  chan=" "\t1-4" "\t5-9" "\t10-13");
-        for (type = 0; type < 2; type++) {
-            AICWFDBG(LOGINFO, "\n  [%d] =", type);
-            for (ch_grp = 0; ch_grp < 3; ch_grp++) {
-                AICWFDBG(LOGINFO, "\t%d/%d", txpwr_ofst2x_v2->pwrofst2x_tbl_2g4_ant0[ch_grp][type], txpwr_ofst2x_v2->pwrofst2x_tbl_2g4_ant1[ch_grp][type]);
-            }
-        }
-        AICWFDBG(LOGINFO, "\npwrofst2x 5g(ant0/ant1): [0]:ofdm_highrate\n"
-            "  chan=" "\t36-50" "\t51-64" "\t98-114" "\t115-130" "\t131-146" "\t147-166");
-        for (type = 0; type < 1; type++) {
-            AICWFDBG(LOGINFO, "\n  [%d] =", type);
-            for (ch_grp = 0; ch_grp < 6; ch_grp++) {
-                AICWFDBG(LOGINFO, "\t%d/%d", txpwr_ofst2x_v2->pwrofst2x_tbl_5g_ant0[ch_grp][type], txpwr_ofst2x_v2->pwrofst2x_tbl_5g_ant1[ch_grp][type]);
-            }
-        }
-        AICWFDBG(LOGINFO, "\n");
-
-        /* Send the MM_SET_TXPWR_OFST_REQ message to UMAC FW */
-        error = rwnx_send_msg(rwnx_hw, txpwr_ofst_req, 1, MM_SET_TXPWR_OFST_CFM, NULL);
-    }else{
-        AICWFDBG(LOGINFO, "%s:Do not use txpwr_ofst2x_v2\r\n", __func__);
-        rwnx_msg_free(rwnx_hw, txpwr_ofst_req);
-    }
 
     return (error);
 }
@@ -3069,10 +1791,10 @@ int rwnx_send_me_config_req(struct rwnx_hw *rwnx_hw)
     #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 6, 0) || defined(CONFIG_VHT_FOR_OLD_KERNEL)
     if(req->vht_supp) {
     	req->vht_cap.vht_capa_info = cpu_to_le32(vht_cap->cap);
-    	req->vht_cap.rx_highest = cpu_to_le16(vht_cap->vht_mcs.rx_highest);
-    	req->vht_cap.rx_mcs_map = cpu_to_le16(vht_cap->vht_mcs.rx_mcs_map);
-    	req->vht_cap.tx_highest = cpu_to_le16(vht_cap->vht_mcs.tx_highest);
-    	req->vht_cap.tx_mcs_map = cpu_to_le16(vht_cap->vht_mcs.tx_mcs_map);
+    	req->vht_cap.rx_highest = (__force u16_l)vht_cap->vht_mcs.rx_highest;
+    	req->vht_cap.rx_mcs_map = (__force u16_l)vht_cap->vht_mcs.rx_mcs_map;
+    	req->vht_cap.tx_highest = (__force u16_l)vht_cap->vht_mcs.tx_highest;
+    	req->vht_cap.tx_mcs_map = (__force u16_l)vht_cap->vht_mcs.tx_mcs_map;
     }
     #endif
 
@@ -3094,12 +1816,12 @@ int rwnx_send_me_config_req(struct rwnx_hw *rwnx_hw)
 		for (i = 0; i < ARRAY_SIZE(he_cap->he_cap_elem.phy_cap_info); i++) {
 			req->he_cap.phy_cap_info[i] = he_cap->he_cap_elem.phy_cap_info[i];
 		}
-		req->he_cap.mcs_supp.rx_mcs_80 = cpu_to_le16(he_cap->he_mcs_nss_supp.rx_mcs_80);
-		req->he_cap.mcs_supp.tx_mcs_80 = cpu_to_le16(he_cap->he_mcs_nss_supp.tx_mcs_80);
-		req->he_cap.mcs_supp.rx_mcs_160 = cpu_to_le16(he_cap->he_mcs_nss_supp.rx_mcs_160);
-		req->he_cap.mcs_supp.tx_mcs_160 = cpu_to_le16(he_cap->he_mcs_nss_supp.tx_mcs_160);
-		req->he_cap.mcs_supp.rx_mcs_80p80 = cpu_to_le16(he_cap->he_mcs_nss_supp.rx_mcs_80p80);
-		req->he_cap.mcs_supp.tx_mcs_80p80 = cpu_to_le16(he_cap->he_mcs_nss_supp.tx_mcs_80p80);
+		req->he_cap.mcs_supp.rx_mcs_80 = (__force u16_l)he_cap->he_mcs_nss_supp.rx_mcs_80;
+		req->he_cap.mcs_supp.tx_mcs_80 = (__force u16_l)he_cap->he_mcs_nss_supp.tx_mcs_80;
+		req->he_cap.mcs_supp.rx_mcs_160 = (__force u16_l)he_cap->he_mcs_nss_supp.rx_mcs_160;
+		req->he_cap.mcs_supp.tx_mcs_160 = (__force u16_l)he_cap->he_mcs_nss_supp.tx_mcs_160;
+		req->he_cap.mcs_supp.rx_mcs_80p80 = (__force u16_l)he_cap->he_mcs_nss_supp.rx_mcs_80p80;
+		req->he_cap.mcs_supp.tx_mcs_80p80 = (__force u16_l)he_cap->he_mcs_nss_supp.tx_mcs_80p80;
 		for (i = 0; i < MAC_HE_PPE_THRES_MAX_LEN; i++) {
 			req->he_cap.ppe_thres[i] = he_cap->ppe_thres[i];
 		}
@@ -3141,18 +1863,11 @@ int rwnx_send_me_config_req(struct rwnx_hw *rwnx_hw)
 	/* Send the ME_CONFIG_REQ message to LMAC FW */
     return rwnx_send_msg(rwnx_hw, req, 1, ME_CONFIG_CFM, NULL);
 }
-
-int rwnx_send_me_chan_config_req(struct rwnx_hw *rwnx_hw, char *ccode)
+int rwnx_send_me_chan_config_req(struct rwnx_hw *rwnx_hw)
 {
     struct me_chan_config_req *req;
     struct wiphy *wiphy = rwnx_hw->wiphy;
     int i;
-#ifdef CONFIG_POWER_LIMIT
-	int8_t max_pwr;
-	uint8_t r_idx;
-	txpwr_loss_conf_t txpwr_loss_tmp;
-	txpwr_loss_conf_t *txpwr_loss;
-#endif
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
@@ -3161,21 +1876,6 @@ int rwnx_send_me_chan_config_req(struct rwnx_hw *rwnx_hw, char *ccode)
                                             sizeof(struct me_chan_config_req));
     if (!req)
         return -ENOMEM;
-
-
-#ifdef CONFIG_POWER_LIMIT
-	txpwr_loss = &txpwr_loss_tmp;
-	get_userconfig_txpwr_loss(txpwr_loss);
-
-	if (txpwr_loss->loss_enable_2g4 == 1)
-		AICWFDBG(LOGINFO, "%s:loss_value_2g4: %d\r\n", __func__,
-					txpwr_loss->loss_value_2g4);
-	if (txpwr_loss->loss_enable_5g == 1)
-		AICWFDBG(LOGINFO, "%s:loss_value_5g: %d\r\n", __func__,
-				 txpwr_loss->loss_value_5g);
-
-	r_idx = get_ccode_region(ccode);
-#endif
 
     req->chan2G4_cnt=  0;
     if (wiphy->bands[NL80211_BAND_2GHZ] != NULL) {
@@ -3188,16 +1888,6 @@ int rwnx_send_me_chan_config_req(struct rwnx_hw *rwnx_hw, char *ccode)
             req->chan2G4[req->chan2G4_cnt].band = NL80211_BAND_2GHZ;
             req->chan2G4[req->chan2G4_cnt].freq = b->channels[i].center_freq;
             req->chan2G4[req->chan2G4_cnt].tx_power = chan_to_fw_pwr(b->channels[i].max_power);
-            #ifdef CONFIG_POWER_LIMIT
-            {
-                max_pwr = get_powerlimit_by_freq(PHY_BAND_2G4, req->chan2G4[req->chan2G4_cnt].freq, r_idx);
-                if (txpwr_loss->loss_enable_2g4 == 1)
-                    max_pwr -= txpwr_loss->loss_value_2g4;
-                if (req->chan2G4[req->chan2G4_cnt].tx_power > max_pwr) {
-                    req->chan2G4[req->chan2G4_cnt].tx_power = max_pwr;
-                }
-            }
-            #endif
             req->chan2G4_cnt++;
             if (req->chan2G4_cnt == MAC_DOMAINCHANNEL_24G_MAX)
                 break;
@@ -3215,16 +1905,6 @@ int rwnx_send_me_chan_config_req(struct rwnx_hw *rwnx_hw, char *ccode)
             req->chan5G[req->chan5G_cnt].band = NL80211_BAND_5GHZ;
             req->chan5G[req->chan5G_cnt].freq = b->channels[i].center_freq;
             req->chan5G[req->chan5G_cnt].tx_power = chan_to_fw_pwr(b->channels[i].max_power);
-            #ifdef CONFIG_POWER_LIMIT
-            {
-                max_pwr = get_powerlimit_by_freq(PHY_BAND_5G, req->chan5G[req->chan5G_cnt].freq, r_idx);
-                if (txpwr_loss->loss_enable_5g == 1)
-                    max_pwr -= txpwr_loss->loss_value_5g;
-                if (req->chan5G[req->chan5G_cnt].tx_power > max_pwr) {
-                    req->chan5G[req->chan5G_cnt].tx_power = max_pwr;
-                }
-            }
-            #endif
             req->chan5G_cnt++;
             if (req->chan5G_cnt == MAC_DOMAINCHANNEL_5G_MAX)
                 break;
@@ -3255,25 +1935,15 @@ int rwnx_send_me_set_control_port_req(struct rwnx_hw *rwnx_hw, bool opened, u8 s
     return rwnx_send_msg(rwnx_hw, req, 1, ME_SET_CONTROL_PORT_CFM, NULL);
 }
 
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0))
-struct ieee80211_he_cap_elem_4_19 {
-	u8 mac_cap_info[6];
-	u8 phy_cap_info[11];
-} __packed;
-#endif
 int rwnx_send_me_sta_add(struct rwnx_hw *rwnx_hw, struct station_parameters *params,
                          const u8 *mac, u8 inst_nbr, struct me_sta_add_cfm *cfm)
 {
     struct me_sta_add_req *req;
-
-#if LINUX_VERSION_CODE >= HIGH_KERNEL_VERSION
-    struct link_station_parameters *link_sta_params = &params->link_sta_params;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    u8 *ht_mcs = (u8 *)&params->ht_capa->mcs;
 #else
-    struct station_parameters *link_sta_params = params;
+    u8 *ht_mcs = (u8 *)&params->link_sta_params.ht_capa->mcs;
 #endif
-
-	u8 *ht_mcs = (u8 *)&link_sta_params->ht_capa->mcs;
-
     int i;
     struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[inst_nbr];
     #if (defined CONFIG_HE_FOR_OLD_KERNEL) || (defined CONFIG_VHT_FOR_OLD_KERNEL)
@@ -3286,15 +1956,6 @@ int rwnx_send_me_sta_add(struct rwnx_hw *rwnx_hw, struct station_parameters *par
     #endif
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
-#ifdef CONFIG_RADAR_OR_IR_DETECT
-	if((rwnx_hw->radar.sta_num == 0) && (rwnx_hw->radar.status != RWNX_RADAR_INSERVICE_BUSY))
-		rwnx_hw->radar.status = RWNX_RADAR_INSERVICE_BUSY;
-
-	AICWFDBG(LOGINFO, "DFS: assoc add num %d, %d\n", rwnx_hw->radar.sta_num, rwnx_hw->radar.status);
-	if(rwnx_hw->radar.sta_num < 0x0FFF)
-		rwnx_hw->radar.sta_num++;
-#endif
-
     /* Build the MM_STA_ADD_REQ message */
     req = rwnx_msg_zalloc(ME_STA_ADD_REQ, TASK_ME, DRV_TASK_ID,
                                   sizeof(struct me_sta_add_req));
@@ -3304,58 +1965,76 @@ int rwnx_send_me_sta_add(struct rwnx_hw *rwnx_hw, struct station_parameters *par
     /* Set parameters for the MM_STA_ADD_REQ message */
     memcpy(&(req->mac_addr.array[0]), mac, ETH_ALEN);
 
-	req->rate_set.length = link_sta_params->supported_rates_len;;
-	for (i = 0; i < link_sta_params->supported_rates_len; i++)
-		req->rate_set.array[i] = link_sta_params->supported_rates[i];
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    req->rate_set.length = params->supported_rates_len;
+#else
+	req->rate_set.length = params->link_sta_params.supported_rates_len;
+#endif//LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    for (i = 0; i < req->rate_set.length; i++){
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+		req->rate_set.array[i] = params->supported_rates[i];
+#else
+		req->rate_set.array[i] = params->link_sta_params.supported_rates[i];
+#endif//LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    }
 
     req->flags = 0;
+    
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+	if (params->ht_capa) {
+		const struct ieee80211_ht_cap *ht_capa = params->ht_capa;
+#else
+	if (params->link_sta_params.ht_capa) {
+		const struct ieee80211_ht_cap *ht_capa = params->link_sta_params.ht_capa;
+#endif//LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
 
-	if (link_sta_params->ht_capa) {
-		const struct ieee80211_ht_cap *ht_capa = link_sta_params->ht_capa;
 
         req->flags |= STA_HT_CAPA;
-        req->ht_cap.ht_capa_info = cpu_to_le16(ht_capa->cap_info);
+        req->ht_cap.ht_capa_info = (__force u16_l)ht_capa->cap_info;
         req->ht_cap.a_mpdu_param = ht_capa->ampdu_params_info;
         for (i = 0; i < sizeof(ht_capa->mcs); i++)
             req->ht_cap.mcs_rate[i] = ht_mcs[i];
-        req->ht_cap.ht_extended_capa = cpu_to_le16(ht_capa->extended_ht_cap_info);
-        req->ht_cap.tx_beamforming_capa = cpu_to_le32(ht_capa->tx_BF_cap_info);
+        req->ht_cap.ht_extended_capa = (__force u16_l)ht_capa->extended_ht_cap_info;
+        req->ht_cap.tx_beamforming_capa = (__force u32_l)ht_capa->tx_BF_cap_info;
         req->ht_cap.asel_capa = ht_capa->antenna_selection_info;
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
-    if (link_sta_params->vht_capa) {
-		const struct ieee80211_vht_cap *vht_capa = link_sta_params->vht_capa;
-
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    if (params->vht_capa) {
+        const struct ieee80211_vht_cap *vht_capa = params->vht_capa;
+#else
+	if (params->link_sta_params.vht_capa) {
+		const struct ieee80211_vht_cap *vht_capa = params->link_sta_params.vht_capa;
+#endif//LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
         req->flags |= STA_VHT_CAPA;
-        req->vht_cap.vht_capa_info = cpu_to_le32(vht_capa->vht_cap_info);
-        req->vht_cap.rx_highest = cpu_to_le16(vht_capa->supp_mcs.rx_highest);
-        req->vht_cap.rx_mcs_map = cpu_to_le16(vht_capa->supp_mcs.rx_mcs_map);
-        req->vht_cap.tx_highest = cpu_to_le16(vht_capa->supp_mcs.tx_highest);
-        req->vht_cap.tx_mcs_map = cpu_to_le16(vht_capa->supp_mcs.tx_mcs_map);
+        req->vht_cap.vht_capa_info = (__force u32_l)vht_capa->vht_cap_info;
+        req->vht_cap.rx_highest = (__force u16_l)vht_capa->supp_mcs.rx_highest;
+        req->vht_cap.rx_mcs_map = (__force u16_l)vht_capa->supp_mcs.rx_mcs_map;
+        req->vht_cap.tx_highest = (__force u16_l)vht_capa->supp_mcs.tx_highest;
+        req->vht_cap.tx_mcs_map = (__force u16_l)vht_capa->supp_mcs.tx_mcs_map;
     }
 #elif defined(CONFIG_VHT_FOR_OLD_KERNEL)
     if (sta->vht) {
-        //const struct ieee80211_vht_cap *vht_capa = rwnx_vht_capa;
+        const struct ieee80211_vht_cap *vht_capa = rwnx_vht_capa;
 
         req->flags |= STA_VHT_CAPA;
-        req->vht_cap.vht_capa_info = cpu_to_le32(rwnx_vht_capa->cap);
-        req->vht_cap.rx_highest = sta->supp_mcs.rx_highest;//cpu_to_le16(rwnx_vht_capa->vht_mcs.rx_highest);
-        req->vht_cap.rx_mcs_map = sta->supp_mcs.rx_mcs_map;//cpu_to_le16(rwnx_vht_capa->vht_mcs.rx_mcs_map);
-        req->vht_cap.tx_highest = sta->supp_mcs.tx_highest;//cpu_to_le16(rwnx_vht_capa->vht_mcs.tx_highest);
-        req->vht_cap.tx_mcs_map = sta->supp_mcs.tx_mcs_map;//cpu_to_le16(rwnx_vht_capa->vht_mcs.tx_mcs_map);
+        req->vht_cap.vht_capa_info = (__force u32_l)vht_capa->vht_cap_info;
+        req->vht_cap.rx_highest = (__force u16_l)vht_capa->supp_mcs.rx_highest;
+        req->vht_cap.rx_mcs_map = (__force u16_l)vht_capa->supp_mcs.rx_mcs_map;
+        req->vht_cap.tx_highest = (__force u16_l)vht_capa->supp_mcs.tx_highest;
+        req->vht_cap.tx_mcs_map = (__force u16_l)vht_capa->supp_mcs.tx_mcs_map;
     }
 #endif
 
-	AICWFDBG(LOGDEBUG,"rx map %x  rx high %x tx map %x tx high %x \n",req->vht_cap.rx_mcs_map,req->vht_cap.rx_highest,req->vht_cap.tx_mcs_map,req->vht_cap.tx_highest);
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
-	if (link_sta_params->he_capa) {
-	#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 20, 0)
-		const struct ieee80211_he_cap_elem_4_19 *he_capa = (const struct ieee80211_he_cap_elem_4_19 *) link_sta_params->he_capa;
-	#else
-		const struct ieee80211_he_cap_elem *he_capa = link_sta_params->he_capa;
-	#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+	if (params->he_capa) {
+		const struct ieee80211_he_cap_elem *he_capa = params->he_capa;
+#else
+	if (params->link_sta_params.he_capa) {
+		const struct ieee80211_he_cap_elem *he_capa = params->link_sta_params.he_capa;
+#endif//LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
         struct ieee80211_he_mcs_nss_supp *mcs_nss_supp =
                                 (struct ieee80211_he_mcs_nss_supp *)(he_capa + 1);
 
@@ -3381,13 +2060,13 @@ int rwnx_send_me_sta_add(struct rwnx_hw *rwnx_hw, struct station_parameters *par
 								(struct ieee80211_he_mcs_nss_supp *)(he_capa + 1);
 		req->flags |= STA_HE_CAPA;
 		for (i = 0; i < ARRAY_SIZE(he_capa->mac_cap_info); i++) {
-			req->he_cap.mac_cap_info[i] = sta->he_cap_elem.mac_cap_info[i];//he_capa->mac_cap_info[i];
+			req->he_cap.mac_cap_info[i] = he_capa->mac_cap_info[i];
 		}
 		for (i = 0; i < ARRAY_SIZE(he_capa->phy_cap_info); i++) {
-			req->he_cap.phy_cap_info[i] = sta->he_cap_elem.phy_cap_info[i];//he_capa->phy_cap_info[i];
+			req->he_cap.phy_cap_info[i] = he_capa->phy_cap_info[i];
 		}
-		req->he_cap.mcs_supp.rx_mcs_80 = sta->he_mcs_nss_supp.rx_mcs_80;//mcs_nss_supp->rx_mcs_80;
-		req->he_cap.mcs_supp.tx_mcs_80 = sta->he_mcs_nss_supp.tx_mcs_80;//mcs_nss_supp->tx_mcs_80;
+		req->he_cap.mcs_supp.rx_mcs_80 = mcs_nss_supp->rx_mcs_80;
+		req->he_cap.mcs_supp.tx_mcs_80 = mcs_nss_supp->tx_mcs_80;
 		req->he_cap.mcs_supp.rx_mcs_160 = mcs_nss_supp->rx_mcs_160;
 		req->he_cap.mcs_supp.tx_mcs_160 = mcs_nss_supp->tx_mcs_160;
 		req->he_cap.mcs_supp.rx_mcs_80p80 = mcs_nss_supp->rx_mcs_80p80;
@@ -3396,9 +2075,6 @@ int rwnx_send_me_sta_add(struct rwnx_hw *rwnx_hw, struct station_parameters *par
 	#endif
 #endif
 
-	AICWFDBG(LOGDEBUG,"rwnx sta add he mcs/nss rx mcs 80 0x%04x \n",le16_to_cpu(req->he_cap.mcs_supp.rx_mcs_80));
-	AICWFDBG(LOGDEBUG,"rwnx sta add he mcs/nss tx mcs 80 0x%04x \n",le16_to_cpu(req->he_cap.mcs_supp.tx_mcs_80));
-
     if (params->sta_flags_set & BIT(NL80211_STA_FLAG_WME))
         req->flags |= STA_QOS_CAPA;
 
@@ -3406,8 +2082,13 @@ int rwnx_send_me_sta_add(struct rwnx_hw *rwnx_hw, struct station_parameters *par
         req->flags |= STA_MFP_CAPA;
 
     #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0)
-    if (link_sta_params->opmode_notif_used) {
-		req->opmode = link_sta_params->opmode_notif_used;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+    if (params->opmode_notif_used) {
+		req->opmode = params->opmode_notif;
+#else
+	if (params->link_sta_params.opmode_notif_used) {
+		req->opmode = params->link_sta_params.opmode_notif;
+#endif//LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
         req->flags |= STA_OPMOD_NOTIF;
     }
     #endif
@@ -3448,15 +2129,6 @@ int rwnx_send_me_sta_del(struct rwnx_hw *rwnx_hw, u8 sta_idx, bool tdls_sta)
     /* Set parameters for the MM_STA_DEL_REQ message */
     req->sta_idx = sta_idx;
     req->tdls_sta = tdls_sta;
-
-#ifdef CONFIG_RADAR_OR_IR_DETECT
-	if((rwnx_hw->radar.sta_num == 1) && (rwnx_hw->radar.status == RWNX_RADAR_INSERVICE_BUSY))
-		rwnx_hw->radar.status = RWNX_RADAR_INSERVICE_DONE;
-
-	AICWFDBG(LOGINFO, "DFS: assoc del num %d, %d\n", rwnx_hw->radar.sta_num, rwnx_hw->radar.status);
-	if(rwnx_hw->radar.sta_num > 0)
-		rwnx_hw->radar.sta_num--;
-#endif
 
     /* Send the ME_STA_DEL_REQ message to LMAC FW */
     return rwnx_send_msg(rwnx_hw, req, 1, ME_STA_DEL_CFM, NULL);
@@ -3574,11 +2246,11 @@ int rwnx_send_sm_connect_req(struct rwnx_hw *rwnx_hw,
     u32_l flags = 0;
     bool gval = false;
     bool pval = false;
-
+	
     rwnx_vif->wep_enabled = false;
     rwnx_vif->wep_auth_err = false;
     rwnx_vif->last_auth_type = 0;
-
+	
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
@@ -3674,7 +2346,7 @@ int rwnx_send_sm_connect_req(struct rwnx_hw *rwnx_hw,
         rwnx_vif->last_auth_type = sme->auth_type;
     }
 #ifdef CONFIG_USE_WIRELESS_EXT
-	memset(rwnx_hw->wext_essid, 0, 33);
+	memset(rwnx_hw->wext_essid, 0, 32);
 	memcpy(rwnx_hw->wext_essid, sme->ssid, (int)sme->ssid_len);
 #endif
 
@@ -3683,6 +2355,8 @@ int rwnx_send_sm_connect_req(struct rwnx_hw *rwnx_hw,
 	memcpy(rwnx_vif->sta.ssid, sme->ssid, rwnx_vif->sta.ssid_len);
 	if (sme->bssid)
 		memcpy(rwnx_vif->sta.bssid, sme->bssid, ETH_ALEN);
+	else
+		memset(rwnx_vif->sta.bssid, 0, ETH_ALEN);
 
 	AICWFDBG(LOGINFO, "%s drv_vif_index:%d connect to %s(%d) channel:%d auth_type:%d\r\n",
 		__func__,
@@ -3692,6 +2366,12 @@ int rwnx_send_sm_connect_req(struct rwnx_hw *rwnx_hw,
 		req->chan.freq,
 		req->auth_type);
 
+    printk("connect mac %x %x %x %x %x %x\n", rwnx_vif->sta.bssid[0],
+        rwnx_vif->sta.bssid[1],
+        rwnx_vif->sta.bssid[2],
+        rwnx_vif->sta.bssid[3],
+        rwnx_vif->sta.bssid[4],
+        rwnx_vif->sta.bssid[5]);
     /* Send the SM_CONNECT_REQ message to LMAC FW */
     return rwnx_send_msg(rwnx_hw, req, 1, SM_CONNECT_CFM, cfm);
 
@@ -3738,7 +2418,7 @@ int rwnx_send_sm_external_auth_required_rsp(struct rwnx_hw *rwnx_hw,
     rsp->vif_idx = rwnx_vif->vif_index;
 
     /* send the SM_EXTERNAL_AUTH_REQUIRED_RSP message UMAC FW */
-    return rwnx_send_msg(rwnx_hw, rsp, 1, SM_EXTERNAL_AUTH_REQUIRED_RSP_CFM, NULL);
+    return rwnx_send_msg(rwnx_hw, rsp, 0, 0, NULL);
 }
 
 int rwnx_send_apm_start_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *vif,
@@ -3818,14 +2498,7 @@ int rwnx_send_apm_start_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *vif,
     req->chan.band = settings->chandef.chan->band;
     req->chan.freq = settings->chandef.chan->center_freq;
 #endif
-
-#ifdef CONFIG_RADAR_OR_IR_DETECT
-	req->chan.flags = get_chan_flags(settings->chandef.chan->flags);
-#else
-	req->chan.flags = 0;
-#endif
-	printk("chan.flags %u \n",req->chan.flags);
-
+    req->chan.flags = 0;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 8, 0)
     req->chan.tx_power = chan_to_fw_pwr(settings->chandef.chan->max_power);
     req->center_freq1 = settings->chandef.center_freq1;
@@ -3878,6 +2551,8 @@ int rwnx_send_apm_stop_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *vif)
     return rwnx_send_msg(rwnx_hw, req, 1, APM_STOP_CFM, NULL);
 }
 
+uint8_t scanning = 0;
+uint8_t p2p_working = 0;
 
 #define P2P_WILDCARD_SSID                       "DIRECT-"
 #define P2P_WILDCARD_SSID_LEN                   (sizeof(P2P_WILDCARD_SSID) - 1)
@@ -3958,7 +2633,7 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
     if (!req)
         return -ENOMEM;
 
-    rwnx_hw->scanning = 1;
+    scanning = 1;
     /* Set parameters */
     req->vif_idx = rwnx_vif->vif_index;
     req->chan_cnt = (u8)min_t(int, SCAN_CHANNEL_MAX, param->n_channels);
@@ -3966,7 +2641,7 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
     req->bssid = mac_addr_bcst;
     req->no_cck = param->no_cck;
 
-#ifdef CONFIG_RADAR_OR_IR_DETECT
+#ifdef RADAR_OR_IR_DETECT
     if (req->ssid_cnt == 0)
         chan_flags |= CHAN_NO_IR;
 #endif
@@ -4014,9 +2689,9 @@ int rwnx_send_scanu_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
 #endif
             AICWFDBG(LOGINFO ,"p2p scan start\n");
 #ifdef CONFIG_STA_SCAN_WHEN_P2P_WORKING
-			rwnx_hw->p2p_working = false;
+			p2p_working = 0;
 #else
-			rwnx_hw->p2p_working = true;
+			p2p_working = 1;
 #endif
         }
     }
@@ -4109,18 +2784,14 @@ int rwnx_send_apm_start_cac_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *vif,
         return -ENOMEM;
 
     /* Set parameters for the APM_START_CAC_REQ message */
-	req->vif_idx = vif->vif_index;
-	req->chan.band = chandef->chan->band;
-	req->chan.type = bw2chnl[chandef->width];
-	req->chan.prim20_freq = chandef->chan->center_freq;
-	req->chan.center1_freq = chandef->center_freq1;
-	req->chan.center2_freq = chandef->center_freq2;
-	req->chan.tx_power = 20;
-	req->chan.flags = get_chan_flags(chandef->chan->flags);
-#ifdef CONFIG_RADAR_OR_IR_DETECT
-	rwnx_hw->radar.status = RWNX_RADAR_CAC_BUSY;
-	AICWFDBG(LOGINFO, "DFS: radar st = %d\n", rwnx_hw->radar.status);
-#endif
+    req->vif_idx = vif->vif_index;
+    req->chan.band = chandef->chan->band;
+    req->chan.freq = chandef->chan->center_freq;
+    req->chan.flags = 0;
+    req->center_freq1 = chandef->center_freq1;
+    req->center_freq2 = chandef->center_freq2;
+    req->ch_width = bw2chnl[chandef->width];
+
     /* Send the APM_START_CAC_REQ message to LMAC FW */
     return rwnx_send_msg(rwnx_hw, req, 1, APM_START_CAC_CFM, cfm);
 }
@@ -4141,10 +2812,6 @@ int rwnx_send_apm_stop_cac_req(struct rwnx_hw *rwnx_hw, struct rwnx_vif *vif)
     req->vif_idx = vif->vif_index;
 
     /* Send the APM_STOP_CAC_REQ message to LMAC FW */
-#ifdef CONFIG_RADAR_OR_IR_DETECT
-	rwnx_hw->radar.status = RWNX_RADAR_CAC_DONE;
-	AICWFDBG(LOGINFO, "DFS: radar st = %d\n", rwnx_hw->radar.status);
-#endif
     return rwnx_send_msg(rwnx_hw, req, 1, APM_STOP_CAC_CFM, NULL);
 }
 
@@ -4704,7 +3371,7 @@ int rwnx_send_dbg_trigger_req(struct rwnx_hw *rwnx_hw, char *msg)
         return -ENOMEM;
 
     /* Set parameters for the MM_DBG_TRIGGER_REQ message */
-    strncpy(req->error, msg, sizeof(req->error));
+    strscpy(req->error, msg, sizeof(req->error));
 
     /* Send the MM_DBG_TRIGGER_REQ message to LMAC FW */
     return rwnx_send_msg(rwnx_hw, req, 0, -1, NULL);
@@ -4878,27 +3545,6 @@ int rwnx_send_dbg_mem_block_write_req(struct rwnx_hw *rwnx_hw, u32 mem_addr,
     return rwnx_send_msg(rwnx_hw, mem_blk_write_req, 1, DBG_MEM_BLOCK_WRITE_CFM, NULL);
 }
 
-int rwnx_send_dbg_mem_block_read_req(struct rwnx_hw *rwnx_hw, u32 mem_addr,
-									u32 mem_size, struct dbg_mem_block_read_cfm *cfm)
-{
-	struct dbg_mem_block_read_req *mem_blk_read_req;
-
-	//RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-	/* Build the DBG_MEM_BLOCK_READ_REQ message */
-	mem_blk_read_req = rwnx_msg_zalloc(DBG_MEM_BLOCK_READ_REQ, TASK_DBG, DRV_TASK_ID,
-										sizeof(struct dbg_mem_block_read_req));
-	if (!mem_blk_read_req)
-		return -ENOMEM;
-
-	/* Set parameters for the DBG_MEM_BLOCK_READ_REQ message */
-	mem_blk_read_req->memaddr = mem_addr;
-	mem_blk_read_req->memsize = mem_size;
-
-	/* Send the DBG_MEM_BLOCK_READ_REQ message to LMAC FW */
-	return rwnx_send_msg(rwnx_hw, mem_blk_read_req, 1, DBG_MEM_BLOCK_READ_CFM, cfm);
-}
-
 int rwnx_send_dbg_start_app_req(struct rwnx_hw *rwnx_hw, u32 boot_addr,
                                 u32 boot_type)
 {
@@ -4971,49 +3617,6 @@ int rwnx_send_dbg_gpio_init_req(struct rwnx_hw *rwnx_hw, u8_l gpio_idx, u8_l gpi
     return rwnx_send_msg(rwnx_hw, gpio_init_req, 1, DBG_GPIO_INIT_CFM, NULL);
 }
 
-#ifdef CONFIG_WOWLAN
-int rwnx_send_set_pkt_filter_req(struct rwnx_hw *rwnx_hw, u8_l *param)
-{
-	struct mm_set_wakeup_info_req *req;
-	int i, err;
-
-	RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-	/* Build the WAKEUP_INFO_REQ message */
-	if (param[2] == 0)
-		req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID,
-							  sizeof(struct mm_set_wakeup_info_req));
-	else
-		req = rwnx_msg_zalloc(MM_SET_VENDOR_HWCONFIG_REQ, TASK_MM, DRV_TASK_ID,
-							  sizeof(struct mm_set_wakeup_info_req) +
-								  2 * param[2] - 1);
-	if (!req)
-		return -ENOMEM;
-
-	req->hwconfig_id = WAKEUP_INFO_REQ;
-	req->code = (u16_l)param[0];
-	req->offset = (u16_l)param[1];
-	req->length = (u16_l)param[2];
-	AICWFDBG(LOGINFO,
-			 "set_wakeup_info_req: id: 0x%x, offset: 0x%x, length: 0x%x\n",
-			 req->code, req->offset, req->length);
-	// AICWFDBG(LOG_INFO, "set_wakeup_info_req mask_pattern:\n");
-	for (i = 0; i < 2 * req->length; i++) {
-		req->mask_and_pattern[i] = param[3 + i];
-		// AICWFDBG(LOG_INFO, KERN_CONT"%02x ", req->mask_and_pattern[i]);
-	}
-
-	/* Send the MM_SET_VENDOR_HWCONFIG_CFM  message to UMAC FW */
-	err = rwnx_send_msg(rwnx_hw, req, 1, MM_SET_VENDOR_HWCONFIG_CFM, NULL);
-	if (err) {
-		AICWFDBG(LOGINFO, "%s msg_fail\n", __func__);
-		return err;
-	}
-
-	return err;
-}
-#endif
-
 int rwnx_send_cfg_rssi_req(struct rwnx_hw *rwnx_hw, u8 vif_index, int rssi_thold, u32 rssi_hyst)
 {
     struct mm_cfg_rssi_req *req;
@@ -5035,10 +3638,10 @@ int rwnx_send_cfg_rssi_req(struct rwnx_hw *rwnx_hw, u8 vif_index, int rssi_thold
     req->rssi_hyst = (u8)rssi_hyst;
 
     /* Send the MM_CFG_RSSI_REQ message to LMAC FW */
-    return rwnx_send_msg(rwnx_hw, req, 1, MM_CFG_RSSI_CFM, NULL);
+    return rwnx_send_msg(rwnx_hw, req, 0, 0, NULL);
 }
 
-//#ifdef CONFIG_USB_BT
+#ifdef CONFIG_USB_BT
 int rwnx_send_reboot(struct rwnx_hw *rwnx_hw)
 {
     int ret = 0;
@@ -5049,78 +3652,4 @@ int rwnx_send_reboot(struct rwnx_hw *rwnx_hw)
     ret = rwnx_send_dbg_start_app_req(rwnx_hw, delay, HOST_START_APP_REBOOT);
     return ret;
 }
-
-int rwnx_send_pwm_init_req(struct rwnx_hw *rwnx_hw, u8 pwm_gpidx, u8 mode, u8 run, u32 tmr_cnt,
-    u32 dty_cnt, u32 step_val, u8 gpio_en, u8 gpio_dir, u8 gpio_val)
-{
-    struct dbg_pwm_init_req *pwm_init_req;
-
-    pwm_init_req = rwnx_msg_zalloc(DBG_PWM_INIT_REQ, TASK_DBG, DRV_TASK_ID,
-                                    sizeof(struct dbg_pwm_init_req));
-    if (!pwm_init_req)
-        return -ENOMEM;
-
-    pwm_init_req->pwm_gpidx = pwm_gpidx;
-    pwm_init_req->mode      = mode;
-    pwm_init_req->run       = run;
-    pwm_init_req->tmr_cnt   = tmr_cnt;
-    pwm_init_req->dty_cnt   = dty_cnt;
-    pwm_init_req->step_val  = step_val;
-    pwm_init_req->gpio_en   = gpio_en;
-    pwm_init_req->gpio_dir  = gpio_dir;
-    pwm_init_req->gpio_val  = gpio_val;
-
-
-    return rwnx_send_msg(rwnx_hw, pwm_init_req, 1, DBG_PWM_INIT_CFM, NULL);
-}
-
-int rwnx_send_pwm_deinit_req(struct rwnx_hw *rwnx_hw, u8 pwm_gpidx, u8 gpio_en, u8 gpio_dir, u8 gpio_val)
-{
-    struct dbg_pwm_deinit_req *pwm_deinit_req;
-
-    pwm_deinit_req = rwnx_msg_zalloc(DBG_PWM_DEINIT_REQ, TASK_DBG, DRV_TASK_ID,
-                                    sizeof(struct dbg_pwm_deinit_req));
-    if (!pwm_deinit_req)
-        return -ENOMEM;
-
-    pwm_deinit_req->pwm_gpidx = pwm_gpidx;
-    pwm_deinit_req->gpio_en   = gpio_en;
-    pwm_deinit_req->gpio_dir  = gpio_dir;
-    pwm_deinit_req->gpio_val  = gpio_val;
-
-    return rwnx_send_msg(rwnx_hw, pwm_deinit_req, 1, DBG_PWM_DEINIT_CFM, NULL);
-}
-
-u32 pwm_tbl[][2] = {
-    {0x40504088, 4},
-};
-
-void rwnx_set_pwm_tbl(struct rwnx_hw *rwnx_hw)
-{
-    int patch_num = 0;
-    int cnt = 0;
-    int ret = 0;
-
-    patch_num = sizeof(pwm_tbl) / sizeof(u32) / 2;
-    for (cnt = 0; cnt < patch_num; cnt++) {
-        ret = rwnx_send_dbg_mem_write_req(rwnx_hw, pwm_tbl[cnt][0], pwm_tbl[cnt][1]);
-        if (ret) {
-            break;
-        }
-    }
-}
-
-
-//#endif // CONFIG_USB_BT
-#ifdef CONFIG_WOWLAN
-int rwnx_send_dummy_reboot(struct rwnx_hw *rwnx_hw)
-{
-    int ret = 0;
-    u32 delay = 2 *1000; //1s
-
-    RWNX_DBG(RWNX_FN_ENTRY_STR);
-
-    ret = rwnx_send_dbg_start_app_req(rwnx_hw, delay, 6);
-    return ret;
-}
-#endif
+#endif // CONFIG_USB_BT

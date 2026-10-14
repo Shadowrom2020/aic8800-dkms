@@ -115,12 +115,21 @@ rwnx_prep_tdls_direct(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
 
     switch (action_code) {
     case WLAN_PUB_ACTION_TDLS_DISCOVER_RES:
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
+        skb_put(skb, 2 + sizeof(mgmt->u.action.tdls_discover_resp));
+        mgmt->u.action.category = WLAN_CATEGORY_PUBLIC;
+        mgmt->u.action.action_code = WLAN_PUB_ACTION_TDLS_DISCOVER_RES;
+        mgmt->u.action.tdls_discover_resp.dialog_token = dialog_token;
+        mgmt->u.action.tdls_discover_resp.capability =
+            cpu_to_le16(rwnx_get_tdls_sta_capab(rwnx_vif, status_code));
+#else
         skb_put(skb, 1 + sizeof(mgmt->u.action.u.tdls_discover_resp));
         mgmt->u.action.category = WLAN_CATEGORY_PUBLIC;
         mgmt->u.action.u.tdls_discover_resp.action_code = WLAN_PUB_ACTION_TDLS_DISCOVER_RES;
         mgmt->u.action.u.tdls_discover_resp.dialog_token = dialog_token;
         mgmt->u.action.u.tdls_discover_resp.capability =
             cpu_to_le16(rwnx_get_tdls_sta_capab(rwnx_vif, status_code));
+#endif
         break;
     default:
         return -EINVAL;
@@ -263,6 +272,7 @@ static u8 rwnx_ac_from_wmm(int ac)
 	switch (ac) {
 	default:
 		WARN_ON_ONCE(1);
+        __attribute__((__fallthrough__));
 	case 0:
 		return AC_BE;
 	case 1:
@@ -608,7 +618,7 @@ rwnx_tdls_add_setup_cfm_ies(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
                               const u8 *extra_ies, size_t extra_ies_len)
 {
     struct ieee80211_supported_band *sband;
-    enum nl80211_band band = rwnx_vif->sta.ap->band;
+    enum nl80211_band band;
     struct ieee80211_sta_ht_cap ht_cap;
     struct ieee80211_sta_vht_cap vht_cap;
 
@@ -624,6 +634,8 @@ rwnx_tdls_add_setup_cfm_ies(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
         rcu_read_unlock();
         return;
     }
+
+    band = ap_sta->band;
 
     /* add the QoS param IE if both the peer and we support it */
     if (sta->qos)
@@ -760,13 +772,19 @@ rwnx_tdls_send_mgmt_packet_data(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_v
                       initiator, extra_ies, extra_ies_len, oper_class, chandef);
 
     if (action_code == WLAN_PUB_ACTION_TDLS_DISCOVER_RES) {
+        #if !defined(AIC_CFG80211_COOKIE_INPUT) && LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
         u64 cookie;
+        #endif
         #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0))
         struct cfg80211_mgmt_tx_params params;
 
         params.len = skb->len;
         params.buf = skb->data;
+        #if defined(AIC_CFG80211_COOKIE_INPUT) || LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+        ret = rwnx_start_mgmt_xmit(rwnx_vif, NULL, &params, false, 0);
+        #else
         ret = rwnx_start_mgmt_xmit(rwnx_vif, NULL, &params, false, &cookie);
+        #endif
         #else
         ret = rwnx_start_mgmt_xmit(rwnx_vif, NULL, NULL, false, 0, skb->data, skb->len, false, false, &cookie);
         #endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0) */

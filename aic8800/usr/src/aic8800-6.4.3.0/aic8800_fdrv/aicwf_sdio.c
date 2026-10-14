@@ -23,6 +23,7 @@
 #ifdef CONFIG_INGENIC_T20
 #include "mach/jzmmc.h"
 #endif /* CONFIG_INGENIC_T20 */
+extern uint8_t scanning;
 
 #ifdef CONFIG_PLATFORM_ALLWINNER
 void platform_wifi_power_off(void);
@@ -432,8 +433,8 @@ int aicwf_sdio_sleep_allow(struct aic_sdio_dev *sdiodev)
         }
     }
 
-    sdio_info("sleep: %d, %d\n", sdiodev->state, rwnx_hw->scanning);
-    if (sdiodev->state == SDIO_ACTIVE_ST  && !rwnx_hw->scanning && !rwnx_hw->is_p2p_alive \
+    sdio_info("sleep: %d, %d\n", sdiodev->state, scanning);
+    if (sdiodev->state == SDIO_ACTIVE_ST  && !scanning && !rwnx_hw->is_p2p_alive \
                 && !rwnx_hw->is_p2p_connected && dhcped) {
         down(&sdiodev->pwrctl_wakeup_sema);
         if (rwnx_hw->vif_started) {
@@ -527,7 +528,13 @@ static void aicwf_sdio_bus_stop(struct device *dev)
 
     aicwf_sdio_pwrctl_timer(sdiodev, 0);
     if(timer_pending(&sdiodev->rwnx_hw->p2p_alive_timer)){
-        ret = del_timer(&sdiodev->rwnx_hw->p2p_alive_timer);}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+		ret = timer_delete_sync(&sdiodev->rwnx_hw->p2p_alive_timer);
+#else
+        ret = del_timer_sync(&sdiodev->rwnx_hw->p2p_alive_timer);
+#endif
+ }
+
     sdio_dbg("%s\n",__func__);
     if (sdiodev->pwrctl_tsk) {
         complete(&sdiodev->pwrctrl_trgg);
@@ -798,8 +805,6 @@ int aicwf_sdio_send(struct aicwf_tx_priv *tx_priv)
         atomic_dec(&sdiodev->tx_priv->tx_pktcnt);
         spin_unlock_bh(&sdiodev->tx_priv->txqlock);
 
-        if(tx_priv==NULL || tx_priv->tail==NULL || pkt==NULL)
-            txrx_err("null error\n");
         if (aicwf_sdio_aggr(tx_priv, pkt)) {
             aicwf_sdio_aggrbuf_reset(tx_priv);
             sdio_err("add aggr pkts failed!\n");
@@ -996,6 +1001,8 @@ static void aicwf_sdio_bus_pwrctl(struct timer_list *t)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4,14,0)
     struct aic_sdio_dev *sdiodev = (struct aic_sdio_dev *) data;
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+	struct aic_sdio_dev *sdiodev = timer_container_of(sdiodev, t, timer);
 #else
     struct aic_sdio_dev *sdiodev = from_timer(sdiodev, t, timer);
 #endif
@@ -1032,7 +1039,7 @@ static void aicwf_sdio_enq_rxpkt(struct aic_sdio_dev *sdiodev, struct sk_buff *p
 void aicwf_sdio_hal_irqhandler(struct sdio_func *func)
 {
     struct aicwf_bus *bus_if = dev_get_drvdata(&func->dev);
-    struct aic_sdio_dev *sdiodev = bus_if->bus_priv.sdio;
+    struct aic_sdio_dev *sdiodev;
     u8 intstatus = 0;
     u8 byte_len = 0;
     struct sk_buff *pkt = NULL;
@@ -1042,6 +1049,8 @@ void aicwf_sdio_hal_irqhandler(struct sdio_func *func)
         sdio_err("bus err\n");
         return;
     }
+
+    sdiodev = bus_if->bus_priv.sdio;
 
     ret = aicwf_sdio_readb(sdiodev, SDIOWIFI_BLOCK_CNT_REG, &intstatus);
     while(ret || (intstatus & SDIO_OTHER_INTERRUPT)) {
@@ -1080,7 +1089,11 @@ void aicwf_sdio_pwrctl_timer(struct aic_sdio_dev *sdiodev, uint duration)
     spin_lock_bh(&sdiodev->pwrctl_lock);
     if (!duration) {
         if (timer_pending(&sdiodev->timer))
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+			timer_delete_sync(&sdiodev->timer);
+#else
             del_timer_sync(&sdiodev->timer);
+#endif
     } else {
         sdiodev->active_duration = duration;
         timeout = msecs_to_jiffies(sdiodev->active_duration);
