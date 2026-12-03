@@ -70,7 +70,10 @@ cmd_make() {
     export ARCH="$arch"
     kernelver=${kernelver:-$(uname -r)}
     # Logs at e.g. /var/lib/dkms/rtl88???u/1.15.11/5.15.76-v8+/aarch64/log/make.log
-    make all "ARCH=$ARCH" "-j$nproc" "KVER=$kernelver" "KSRC=/lib/modules/$kernelver/build"
+    # Pass any extra arguments through to make: dkms appends e.g. CC=clang
+    # LLVM=1 for clang-built kernels, after the "all" target from dkms.conf
+    test "$#" -gt 0 || set -- all
+    make "ARCH=$ARCH" "-j$nproc" "KVER=$kernelver" "KSRC=/lib/modules/$kernelver/build" "$@"
 }
 
 # Cloned to postinst

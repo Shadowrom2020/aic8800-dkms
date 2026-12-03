@@ -3501,6 +3501,16 @@ static int rwnx_cfg80211_scan(struct wiphy *wiphy,
     return 0;
 }
 
+/* Since Linux 7.4 the key callbacks get the nl80211 key type instead of a
+ * "pairwise" flag (AIC_CFG80211_KEY_TYPE is detected in the Makefile) */
+#ifdef AIC_CFG80211_KEY_TYPE
+#define AIC_KEY_TYPE_ARG enum nl80211_key_type key_type
+#define AIC_KEY_TYPE_GROUP NL80211_KEYTYPE_GROUP
+#else
+#define AIC_KEY_TYPE_ARG bool pairwise
+#define AIC_KEY_TYPE_GROUP false
+#endif
+
 bool key_flag = false;
 /**
  * @add_key: add a key with the given parameters. @mac_addr will be %NULL
@@ -3515,11 +3525,14 @@ static int rwnx_cfg80211_add_key(struct wiphy *wiphy,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
                                                                  int link_id,
 #endif
-                                 u8 key_index, bool pairwise, const u8 *mac_addr,
+                                 u8 key_index, AIC_KEY_TYPE_ARG, const u8 *mac_addr,
                                  struct key_params *params)
 {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
     struct net_device *netdev = wdev->netdev;
+#endif
+#ifdef AIC_CFG80211_KEY_TYPE
+    bool pairwise = (key_type == NL80211_KEYTYPE_PAIRWISE);
 #endif
     struct rwnx_hw *rwnx_hw = wiphy_priv(wiphy);
     struct rwnx_vif *vif = netdev_priv(netdev);
@@ -3620,7 +3633,7 @@ static int rwnx_cfg80211_get_key(struct wiphy *wiphy,
                                                                  int link_id,
 #endif
 
-                                 u8 key_index, bool pairwise, const u8 *mac_addr,
+                                 u8 key_index, AIC_KEY_TYPE_ARG, const u8 *mac_addr,
                                  void *cookie,
                                  void (*callback)(void *cookie, struct key_params*))
 {
@@ -3644,7 +3657,7 @@ static int rwnx_cfg80211_del_key(struct wiphy *wiphy,
                                                                  int link_id,
 #endif
 
-                                 u8 key_index, bool pairwise, const u8 *mac_addr)
+                                 u8 key_index, AIC_KEY_TYPE_ARG, const u8 *mac_addr)
 {
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
     struct net_device *netdev = wdev->netdev;
@@ -3793,7 +3806,7 @@ static int rwnx_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
                                 0,
 #endif
-	sme->key_idx, false, NULL, &key_params);
+	sme->key_idx, AIC_KEY_TYPE_GROUP, NULL, &key_params);
     }
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(CONFIG_WPA3_FOR_OLD_KERNEL)
     else if ((sme->auth_type == NL80211_AUTHTYPE_SAE) &&

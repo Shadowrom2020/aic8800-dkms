@@ -10,6 +10,8 @@ ccflags-y += -Wno-format
 ccflags-y += -Wno-declaration-after-statement
 ccflags-y += -Wno-misleading-indentation
 ccflags-y += -Wno-parentheses
+# Vendor code is not warning free; do not fail on CONFIG_WERROR=y kernels
+ccflags-y += -Wno-error
 
 RWNX_VERS_NUM := 6.4.3.0
 
@@ -310,6 +312,9 @@ ccflags-y += -DAIC_CFG80211_PROBE_STATUS_LINK_ID
 endif
 ifneq ($(shell grep -A4 '(\*remain_on_channel)' $(CFG80211_HDR) | grep -c 'rx_addr'),0)
 ccflags-y += -DAIC_CFG80211_ROC_RX_ADDR
+endif
+ifneq ($(shell grep -A3 '(\*add_key)' $(CFG80211_HDR) | grep -c 'enum nl80211_key_type'),0)
+ccflags-y += -DAIC_CFG80211_KEY_TYPE
 endif
 endif
 
