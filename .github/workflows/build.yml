@@ -74,7 +74,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.deb \
+          # The release asset always has the same name, so that
+          # .../releases/latest/download/aic8800-dkms.deb keeps working for
+          # scripts; the version is in the package metadata and the notes
+          mkdir release
+          cp dist/*.deb release/aic8800-dkms.deb
+          gh release create "$GITHUB_REF_NAME" release/aic8800-dkms.deb \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes
