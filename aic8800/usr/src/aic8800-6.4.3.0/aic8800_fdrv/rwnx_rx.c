@@ -226,6 +226,8 @@ static void rwnx_rx_statistic(struct rwnx_hw *rwnx_hw, struct hw_rxhdr *hw_rxhdr
     struct rwnx_rx_rate_stats *rate_stats = &sta->stats.rx_rate;
     struct rx_vector_1 *rxvect = &hw_rxhdr->hwvect.rx_vect1;
     int mpdu, ampdu, mpdu_prev, rate_idx;
+    int size = rate_stats->size;
+    int *table;
 
     /* save complete hwvect */
     sta->stats.last_rx = hw_rxhdr->hwvect;
@@ -243,7 +245,7 @@ static void rwnx_rx_statistic(struct rwnx_hw *rwnx_hw, struct hw_rxhdr *hw_rxhdr
     stats->ampdus_rx_map[ampdu] = mpdu;
 
     /* update rx rate statistic */
-    if (!rate_stats->size)
+    if (!size)
         return;
 
     if (rxvect->format_mod > FORMATMOD_NON_HT_DUP_OFDM) {
@@ -287,14 +289,19 @@ static void rwnx_rx_statistic(struct rwnx_hw *rwnx_hw, struct hw_rxhdr *hw_rxhdr
             rate_idx = N_CCK + idx - 4;
         }
     }
-    if (rate_idx < rate_stats->size) {
-        if (!rate_stats->table[rate_idx])
-            rate_stats->rate_cnt++;
-        rate_stats->table[rate_idx]++;
-        rate_stats->cpt++;
+    if (rate_idx < size) {
+        rcu_read_lock();
+        table = rcu_dereference_raw(rate_stats->table);
+        if (table) {
+            if (!table[rate_idx])
+                rate_stats->rate_cnt++;
+            table[rate_idx]++;
+            rate_stats->cpt++;
+        }
+        rcu_read_unlock();
     } else {
         wiphy_err(rwnx_hw->wiphy, "RX: Invalid index conversion => %d/%d\n",
-                  rate_idx, rate_stats->size);
+                  rate_idx, size);
     }
 #endif
 }
@@ -761,6 +768,8 @@ static void rwnx_rx_mgmt(struct rwnx_hw *rwnx_hw, struct rwnx_vif *rwnx_vif,
         #endif
     } else if ((RWNX_VIF_TYPE(rwnx_vif) == NL80211_IFTYPE_STATION) &&
                (ieee80211_is_action(mgmt->frame_control) &&
+                /* category + action + STA address + target AP address */
+                skb->len >= offsetof(struct ieee80211_mgmt, u.action) + 2 + 2 * ETH_ALEN &&
                 (mgmt->u.action.category == 6))) {
         struct cfg80211_ft_event_params ft_event;
         ft_event.target_ap = (uint8_t *)&mgmt->u.action + ETH_ALEN + 2;
@@ -1009,12 +1018,16 @@ static void rwnx_rx_add_rtap_hdr(struct rwnx_hw* rwnx_hw,
         *pos = 0;
     } else {
         struct ieee80211_supported_band* band =
-                rwnx_hw->wiphy->bands[phy_info->phy_band];
+                phy_info->phy_band < NUM_NL80211_BANDS ?
+                rwnx_hw->wiphy->bands[phy_info->phy_band] : NULL;
         rtap->it_present |= cpu_to_le32(1 << IEEE80211_RADIOTAP_RATE);
-        BUG_ON((rate_idx = legrates_lut[rxvect->leg_rate]) == -1);
+        rate_idx = legrates_lut[rxvect->leg_rate];
         if (phy_info->phy_band == NL80211_BAND_5GHZ)
             rate_idx -= 4;  /* rwnx_ratetable_5ghz[0].hw_value == 4 */
-        *pos = DIV_ROUND_UP(band->bitrates[rate_idx].bitrate, 5);
+        if (band && rate_idx < band->n_bitrates)
+            *pos = DIV_ROUND_UP(band->bitrates[rate_idx].bitrate, 5);
+        else
+            *pos = 0;
     }
     pos++;
 
@@ -1261,33 +1274,59 @@ void arpoffload_proc(struct sk_buff *skb, struct rwnx_vif *rwnx_vif)
     struct iphdr *iphead = (struct iphdr *)(skb->data);
     struct udphdr *udph;
     struct DHCPInfo *dhcph;
+    unsigned int avail = skb_headlen(skb);
+    unsigned int ihl, udp_len, length, offset, opt_len;
+    u8 *option;
 
-    if(skb->protocol == htons(ETH_P_IP)) { // IP
-        if(iphead->protocol == IPPROTO_UDP) { // UDP
-            udph = (struct udphdr *)((u8 *)iphead + (iphead->ihl << 2));
-            if((udph->source == __constant_htons(SERVER_PORT))
-                && (udph->dest == __constant_htons(CLIENT_PORT))) { // DHCP offset/ack
-                dhcph =	(struct DHCPInfo *)((u8 *)udph + sizeof(struct udphdr));
-                if(dhcph->cookie == htonl(DHCP_MAGIC) && dhcph->op == 2 &&
-                    !memcmp(dhcph->chaddr, rwnx_vif->ndev->dev_addr, 6)) { // match magic word
-                    u32 length = ntohs(udph->len) - sizeof(struct udphdr) - offsetof(struct DHCPInfo, options);
-                    u16 offset = 0;
-                    u8 *option = dhcph->options;
-                    while (option[offset]!= DHCP_OPTION_END && offset<length) {
-                        if (option[offset] == DHCP_OPTION_MESSAGE_TYPE) {
-                            if (option[offset+2] == DHCP_ACK) {
-                                dhcped = 1;
-                                if(rwnx_vif->sta.group_cipher_type == WLAN_CIPHER_SUITE_CCMP)
-                                    rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 1);
-                                else
-                                    rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 0);
-                             }
-                        }
-                        offset += 2 + option[offset+1];
-                    }
-                }
+    /* Everything below comes from the network: never read past the frame */
+    if (skb->protocol != htons(ETH_P_IP) || avail < sizeof(struct iphdr))
+        return;
+    if (iphead->protocol != IPPROTO_UDP)
+        return;
+    ihl = iphead->ihl << 2;
+    if (ihl < sizeof(struct iphdr) ||
+        avail < ihl + sizeof(struct udphdr) + offsetof(struct DHCPInfo, options))
+        return;
+
+    udph = (struct udphdr *)((u8 *)iphead + ihl);
+    if ((udph->source != __constant_htons(SERVER_PORT))
+        || (udph->dest != __constant_htons(CLIENT_PORT))) // DHCP offset/ack
+        return;
+
+    dhcph = (struct DHCPInfo *)((u8 *)udph + sizeof(struct udphdr));
+    if (dhcph->cookie != htonl(DHCP_MAGIC) || dhcph->op != 2 ||
+        memcmp(dhcph->chaddr, rwnx_vif->ndev->dev_addr, 6)) // match magic word
+        return;
+
+    udp_len = ntohs(udph->len);
+    if (udp_len > avail - ihl)
+        udp_len = avail - ihl;
+    if (udp_len < sizeof(struct udphdr) + offsetof(struct DHCPInfo, options))
+        return;
+    length = udp_len - sizeof(struct udphdr) - offsetof(struct DHCPInfo, options);
+
+    option = dhcph->options;
+    offset = 0;
+    while (offset < length && option[offset] != DHCP_OPTION_END) {
+        if (option[offset] == 0) { /* pad option: no length byte */
+            offset++;
+            continue;
+        }
+        if (offset + 2 > length)
+            break;
+        opt_len = option[offset+1];
+        if (offset + 2 + opt_len > length)
+            break;
+        if (option[offset] == DHCP_OPTION_MESSAGE_TYPE && opt_len >= 1) {
+            if (option[offset+2] == DHCP_ACK) {
+                dhcped = 1;
+                if(rwnx_vif->sta.group_cipher_type == WLAN_CIPHER_SUITE_CCMP)
+                    rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 1);
+                else
+                    rwnx_send_arpoffload_en_req(rwnx_vif->rwnx_hw, rwnx_vif, dhcph->yiaddr, 0);
             }
         }
+        offset += 2 + opt_len;
     }
 }
 #endif
@@ -1978,6 +2017,8 @@ u8 rwnx_rxdataind_aicwf(struct rwnx_hw *rwnx_hw, void *hostid, void *rx_priv)
         rwnx_vif = rwnx_rx_get_vif(rwnx_hw, rwnx_hw->monitor_vif);
         if (!rwnx_vif) {
             dev_err(rwnx_hw->dev, "Received monitor frame but there is no monitor interface open\n");
+            if (status == RX_STAT_MONITOR)
+                dev_kfree_skb(skb);
             goto check_len_update;
         }
 
@@ -2018,11 +2059,19 @@ u8 rwnx_rxdataind_aicwf(struct rwnx_hw *rwnx_hw, void *hostid, void *rx_priv)
         } else {
         #ifdef CONFIG_RWNX_MON_DATA
         skb_monitor = skb_copy_expand(skb, rtap_len, 0, GFP_ATOMIC);
+        if (!skb_monitor)
+            goto check_len_update;
         skb_monitor->data += (msdu_offset + 2); //sdio/usb word allign
 
         //Save frame length
         frm_len = le32_to_cpu(hw_rxhdr->hwvect.len);
         #endif
+        }
+
+        if (!skb_monitor) {
+            if (status == RX_STAT_MONITOR)
+                dev_kfree_skb(skb);
+            goto check_len_update;
         }
 
         skb_reset_tail_pointer(skb_monitor);
@@ -2065,7 +2114,7 @@ check_len_update:
         hdr = (struct ieee80211_hdr *)(skb->data + msdu_offset);
         rwnx_vif = rwnx_rx_get_vif(rwnx_hw, hw_rxhdr->flags_vif_idx);
         if (rwnx_vif) {
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+#if !defined(AIC_CFG80211_SPURIOUS_LINK_ID) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
             cfg80211_rx_spurious_frame(rwnx_vif->ndev, hdr->addr2, GFP_ATOMIC);
 #else
             cfg80211_rx_spurious_frame(rwnx_vif->ndev, hdr->addr2, -1, GFP_ATOMIC);
@@ -2150,6 +2199,9 @@ check_len_update:
 
                 sta = &rwnx_hw->sta_table[hw_rxhdr->flags_sta_idx];
                 rwnx_rx_statistic(rwnx_hw, hw_rxhdr, sta);
+                sta->stats.traffic.rx_packets++;
+                sta->stats.traffic.rx_bytes += skb->len;
+                sta->stats.traffic.last_rx_time = jiffies;
 
                 if (sta->vlan_idx != rwnx_vif->vif_index) {
                     rwnx_vif = rwnx_hw->vif_table[sta->vlan_idx];
@@ -2161,7 +2213,7 @@ check_len_update:
 
                 if (hw_rxhdr->flags_is_4addr && !rwnx_vif->use_4addr) {
                     cfg80211_rx_unexpected_4addr_frame(rwnx_vif->ndev,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
+#if !defined(AIC_CFG80211_SPURIOUS_LINK_ID) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 17, 0)
                                                        sta->mac_addr, GFP_ATOMIC);
 #else
                                                        sta->mac_addr, -1, GFP_ATOMIC);

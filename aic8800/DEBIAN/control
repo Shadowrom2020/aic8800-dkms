@@ -2,12 +2,12 @@ Package: aic8800-dkms
 Source: aic8800
 Version: 6.4.3.0-0b1
 Architecture: all
-Maintainer: BrosTrend <support@brostrend.com>
+Maintainer: Shadowrom2020 <Shadowrom2020@users.noreply.github.com>
 Installed-Size: 5441
 Depends: dkms (>= 2.1.0.0), eject, linux-libc-dev, libc6-dev
 Section: kernel
 Priority: optional
-Homepage: https://linux.brostrend.com
+Homepage: https://github.com/Shadowrom2020/aic8800-dkms
 Description: dkms source for the aic8800 network driver
  aic8800 is the Linux device driver released for the AIC 8800 WiFi
  controllers with USB interface.

@@ -26,6 +26,7 @@
 #include "rwnx_events.h"
 #include "rwnx_compat.h"
 #include "aicwf_txrxif.h"
+#include "aicwf_compat_8800dc.h"
 #ifdef CONFIG_USE_WIRELESS_EXT
 #include "aicwf_wext_linux.h"
 #endif
@@ -50,7 +51,8 @@ static int rwnx_freq_to_idx(struct rwnx_hw *rwnx_hw, int freq)
         }
     }
 
-    BUG_ON(1);
+    /* the frequency comes from the firmware: do not panic on a bad one */
+    return -1;
 
 exit:
     // Channel has been found, return the index
@@ -320,7 +322,7 @@ static inline int rwnx_rx_channel_survey_ind(struct rwnx_hw *rwnx_hw,
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
-    if (idx >  ARRAY_SIZE(rwnx_hw->survey))
+    if (idx < 0 || idx >= ARRAY_SIZE(rwnx_hw->survey))
         return 0;
 
     rwnx_survey = &rwnx_hw->survey[idx];
@@ -419,6 +421,7 @@ static inline int rwnx_rx_csa_counter_ind(struct rwnx_hw *rwnx_hw,
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
+    spin_lock_bh(&rwnx_hw->cb_lock);
     // Look for VIF entry
     list_for_each_entry(vif, &rwnx_hw->vifs, list) {
         if (vif->vif_index == ind->vif_index) {
@@ -436,6 +439,7 @@ static inline int rwnx_rx_csa_counter_ind(struct rwnx_hw *rwnx_hw,
 
 #endif
     }
+    spin_unlock_bh(&rwnx_hw->cb_lock);
 
     return 0;
 }
@@ -451,6 +455,7 @@ static inline int rwnx_rx_csa_finish_ind(struct rwnx_hw *rwnx_hw,
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
+    spin_lock_bh(&rwnx_hw->cb_lock);
     // Look for VIF entry
     list_for_each_entry(vif, &rwnx_hw->vifs, list) {
         if (vif->vif_index == ind->vif_index) {
@@ -465,7 +470,11 @@ static inline int rwnx_rx_csa_finish_ind(struct rwnx_hw *rwnx_hw,
             if (vif->ap.csa) {
                 vif->ap.csa->status = ind->status;
                 vif->ap.csa->ch_idx = ind->chan_idx;
-                schedule_work(&vif->ap.csa->work);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+                wiphy_work_queue(rwnx_hw->wiphy, &vif->csa_work);
+#else
+                schedule_work(&vif->csa_work);
+#endif
             } else
                 netdev_err(vif->ndev, "CSA finish indication but no active CSA");
         } else {
@@ -480,6 +489,7 @@ static inline int rwnx_rx_csa_finish_ind(struct rwnx_hw *rwnx_hw,
             }
         }
     }
+    spin_unlock_bh(&rwnx_hw->cb_lock);
 
     return 0;
 }
@@ -494,6 +504,7 @@ static inline int rwnx_rx_csa_traffic_ind(struct rwnx_hw *rwnx_hw,
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
+    spin_lock_bh(&rwnx_hw->cb_lock);
     // Look for VIF entry
     list_for_each_entry(vif, &rwnx_hw->vifs, list) {
         if (vif->vif_index == ind->vif_index) {
@@ -508,6 +519,7 @@ static inline int rwnx_rx_csa_traffic_ind(struct rwnx_hw *rwnx_hw,
         else
             rwnx_txq_vif_stop(vif, RWNX_TXQ_STOP_CSA, rwnx_hw);
     }
+    spin_unlock_bh(&rwnx_hw->cb_lock);
 
     return 0;
 }
@@ -760,9 +772,14 @@ static inline int rwnx_rx_me_tkip_mic_failure_ind(struct rwnx_hw *rwnx_hw,
 {
     struct me_tkip_mic_failure_ind *ind = (struct me_tkip_mic_failure_ind *)msg->param;
     struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
-    struct net_device *dev = rwnx_vif->ndev;
+    struct net_device *dev;
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
+
+    /* rwnx_close() clears the table entry while indications may be queued */
+    if (!rwnx_vif)
+        return 0;
+    dev = rwnx_vif->ndev;
 
     cfg80211_michael_mic_failure(dev, (u8 *)&ind->addr, (ind->ga?NL80211_KEYTYPE_GROUP:
                                  NL80211_KEYTYPE_PAIRWISE), ind->keyid,
@@ -832,6 +849,8 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
     const u8 *extcap_ie;
     const struct ieee_types_extcap *extcap;
     struct ieee80211_channel *chan;
+    int prev_state;
+    bool is_roam;
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
 
@@ -840,6 +859,7 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
 		return 0;
 	}
 	dev = rwnx_vif->ndev;
+	prev_state = atomic_read(&rwnx_vif->drv_conn_state);
 
 
     /* Retrieve IE addresses and lengths */
@@ -949,6 +969,7 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
         }
 #endif
 		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_CONNECTED);
+		aicwf_cca_fix_recheck_8800dc(rwnx_hw);
 
     } else if (ind->status_code == WLAN_STATUS_NOT_SUPPORTED_AUTH_ALG) {
         if (rwnx_vif->wep_enabled) {
@@ -968,11 +989,22 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
         (int)atomic_read(&rwnx_vif->drv_conn_state));
 
 
-    if (!ind->roamed) {//not roaming
-        cfg80211_connect_result(dev, (const u8 *)ind->bssid.array, req_ie,
-                                ind->assoc_req_ie_len, rsp_ie,
-                                ind->assoc_rsp_ie_len, ind->status_code,
-                                GFP_ATOMIC);
+    is_roam = rwnx_vif->sta.is_roam;
+    rwnx_vif->sta.is_roam = false;
+
+    if (prev_state == (int)RWNX_DRV_STATUS_DISCONNECTED) {
+        AICWFDBG(LOGINFO, "%s no connect pending, result dropped \r\n", __func__);
+        return 0;
+    }
+
+    if (!ind->roamed || prev_state != (int)RWNX_DRV_STATUS_CONNECTED) {//not roaming
+        if (is_roam && ind->status_code != 0)
+            cfg80211_disconnected(dev, 0, NULL, 0, 1, GFP_ATOMIC);
+        else
+            cfg80211_connect_result(dev, (const u8 *)ind->bssid.array, req_ie,
+                                    ind->assoc_req_ie_len, rsp_ie,
+                                    ind->assoc_rsp_ie_len, ind->status_code,
+                                    GFP_ATOMIC);
     }
     else {//roaming
         if(ind->status_code != 0){
@@ -1016,8 +1048,10 @@ static inline int rwnx_rx_sm_connect_ind(struct rwnx_hw *rwnx_hw,
 #endif /*LINUX_VERSION_CODE >= KERNEL_VERSION(4, 12, 0)*/
             }
     }
-    netif_tx_start_all_queues(dev);
-    netif_carrier_on(dev);
+    if (ind->status_code == 0) {
+        netif_tx_start_all_queues(dev);
+        netif_carrier_on(dev);
+    }
 
     return 0;
 }
@@ -1067,6 +1101,7 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
     struct sm_disconnect_ind *ind = (struct sm_disconnect_ind *)msg->param;
     struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
     struct net_device *dev;
+    bool roaming;
 #ifdef AICWF_RX_REORDER
     struct reord_ctrl_info *reord_info, *tmp;
     const unsigned char *macaddr;
@@ -1082,6 +1117,14 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
         return 0;
     }
     dev = rwnx_vif->ndev;
+    /* Without an AP entry there is no link to tear down and nothing that
+     * cfg80211 has not been told already, e.g. after a connect attempt was
+     * cancelled. Leave the state alone: a new connect may be in progress. */
+    if (!rwnx_vif->sta.ap) {
+        AICWFDBG(LOGINFO, "%s no AP linked, indication ignored \r\n", __func__);
+        return 0;
+    }
+    roaming = ind->ft_over_ds || rwnx_vif->sta.is_roam;
 
 	//rwnx_cfg80211_unlink_bss(rwnx_hw, rwnx_vif);
 
@@ -1096,7 +1139,7 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
         rwnx_hw->is_p2p_connected = 0;
     /* if vif is not up, rwnx_close has already been called */
     if (rwnx_vif->up) {
-        if (!ind->ft_over_ds) {
+        if (!roaming) {
             cfg80211_disconnected(dev, ind->reason_code, NULL, 0,
                                   (ind->reason_code <= 1), GFP_ATOMIC);
         }
@@ -1135,16 +1178,17 @@ static inline int rwnx_rx_sm_disconnect_ind(struct rwnx_hw *rwnx_hw,
 
     rwnx_txq_sta_deinit(rwnx_hw, rwnx_vif->sta.ap);
     rwnx_txq_tdls_vif_deinit(rwnx_vif);
-    #if 0
+#ifdef CONFIG_DEBUG_FS
     rwnx_dbgfs_unregister_rc_stat(rwnx_hw, rwnx_vif->sta.ap);
-    #endif
+#endif
     rwnx_vif->sta.ap->valid = false;
     rwnx_vif->sta.ap = NULL;
     rwnx_external_auth_disable(rwnx_vif);
     rwnx_chanctx_unlink(rwnx_vif);
 
 	//msleep(200);
-	atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
+	if (!roaming)
+		atomic_set(&rwnx_vif->drv_conn_state, (int)RWNX_DRV_STATUS_DISCONNECTED);
     return 0;
 }
 
@@ -1156,10 +1200,14 @@ static inline int rwnx_rx_sm_external_auth_required_ind(struct rwnx_hw *rwnx_hw,
         (struct sm_external_auth_required_ind *)msg->param;
     struct rwnx_vif *rwnx_vif = rwnx_hw->vif_table[ind->vif_idx];
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(CONFIG_WPA3_FOR_OLD_KERNEL)
-    struct net_device *dev = rwnx_vif->ndev;
+    struct net_device *dev;
     struct cfg80211_external_auth_params params;
 
     RWNX_DBG(RWNX_FN_ENTRY_STR);
+
+    if (!rwnx_vif)
+        return 0;
+    dev = rwnx_vif->ndev;
 
     params.action = NL80211_EXTERNAL_AUTH_START;
     memcpy(params.bssid, ind->bssid.array, ETH_ALEN);
@@ -1512,6 +1560,19 @@ static msg_cb_fct *msg_hdlrs[] = {
 #endif /* CONFIG_RWNX_FULLMAC */
 };
 
+static const u16 msg_hdlrs_cnt[ARRAY_SIZE(msg_hdlrs)] = {
+    [TASK_MM]    = ARRAY_SIZE(mm_hdlrs),
+    [TASK_DBG]   = ARRAY_SIZE(dbg_hdlrs),
+#ifdef CONFIG_RWNX_FULLMAC
+    [TASK_TDLS]  = ARRAY_SIZE(tdls_hdlrs),
+    [TASK_SCANU] = ARRAY_SIZE(scan_hdlrs),
+    [TASK_ME]    = ARRAY_SIZE(me_hdlrs),
+    [TASK_SM]    = ARRAY_SIZE(sm_hdlrs),
+    [TASK_APM]   = ARRAY_SIZE(apm_hdlrs),
+    [TASK_MESH]  = ARRAY_SIZE(mesh_hdlrs),
+#endif /* CONFIG_RWNX_FULLMAC */
+};
+
 /**
  *
  */
@@ -1523,8 +1584,13 @@ void rwnx_rx_handle_msg(struct rwnx_hw *rwnx_hw, struct ipc_e2a_msg *msg)
 	//	MSG_I(msg->id),
 	//	rwnx_id2str[MSG_T(msg->id)][MSG_I(msg->id)]);
 	
-    rwnx_hw->cmd_mgr->msgind(rwnx_hw->cmd_mgr, msg,
-                            msg_hdlrs[MSG_T(msg->id)][MSG_I(msg->id)]);
+    unsigned int t = MSG_T(msg->id), i = MSG_I(msg->id);
+
+    if (t >= ARRAY_SIZE(msg_hdlrs) || !msg_hdlrs[t] || i >= msg_hdlrs_cnt[t]) {
+        pr_warn_ratelimited("rwnx: dropping firmware msg with unknown id 0x%x\n", msg->id);
+        return;
+    }
+    rwnx_hw->cmd_mgr->msgind(rwnx_hw->cmd_mgr, msg, msg_hdlrs[t][i]);
 }
 
 void rwnx_rx_handle_print(struct rwnx_hw *rwnx_hw, u8 *msg, u32 len)

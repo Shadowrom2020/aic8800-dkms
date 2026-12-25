@@ -911,7 +911,7 @@ void aicwf_rx_deinit(struct aicwf_rx_priv* rx_priv)
 #ifdef CONFIG_USB_MSG_IN_EP
 	if(rx_priv->usbdev->chipid != PRODUCT_ID_AIC8801){
 		if (rx_priv->usbdev->bus_if->msg_busrx_thread) {
-			complete(&rx_priv->usbdev->bus_if->msg_busrx_trgg);
+			complete_all(&rx_priv->usbdev->bus_if->msg_busrx_trgg);
 			kthread_stop(rx_priv->usbdev->bus_if->msg_busrx_thread);
 			rx_priv->usbdev->bus_if->msg_busrx_thread = NULL;
 		}

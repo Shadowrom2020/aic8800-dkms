@@ -13,6 +13,7 @@
 
 //#define CREATE_TRACE_POINTS
 #include <linux/list.h>
+#include <linux/delay.h>
 
 #include "rwnx_cmds.h"
 #include "rwnx_defs.h"
@@ -72,6 +73,7 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
         printk(KERN_CRIT"cmd queue crashed\n");
         cmd->result = -EPIPE;
         spin_unlock_bh(&cmd_mgr->lock);
+        kfree(cmd->a2e_msg);
         return -EPIPE;
     }
 
@@ -82,6 +84,7 @@ int cmd_mgr_queue_force_defer(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd
                    cmd_mgr->max_queue_sz);
             cmd->result = -ENOMEM;
             spin_unlock_bh(&cmd_mgr->lock);
+            kfree(cmd->a2e_msg);
             return -ENOMEM;
         }
     }
@@ -127,10 +130,21 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
 #endif
     spin_lock_bh(&cmd_mgr->lock);
 
+    while (cmd->e2a_msg && !list_empty(&cmd_mgr->cmds) &&
+           cmd_mgr->state != RWNX_CMD_MGR_STATE_CRASHED) {
+        spin_unlock_bh(&cmd_mgr->lock);
+        if (in_softirq())
+            mdelay(10);
+        else
+            msleep(50);
+        spin_lock_bh(&cmd_mgr->lock);
+    }
+
     if (cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED) {
         printk(KERN_CRIT"cmd queue crashed\n");
         cmd->result = -EPIPE;
         spin_unlock_bh(&cmd_mgr->lock);
+        kfree(cmd->a2e_msg);
         return -EPIPE;
     }
 
@@ -143,6 +157,7 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
                    cmd_mgr->max_queue_sz);
             cmd->result = -ENOMEM;
             spin_unlock_bh(&cmd_mgr->lock);
+            kfree(cmd->a2e_msg);
             return -ENOMEM;
         }
         last = list_entry(cmd_mgr->cmds.prev, struct rwnx_cmd, list);
@@ -214,7 +229,12 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
         }
         #else
         unsigned long tout = msecs_to_jiffies(RWNX_80211_CMD_TIMEOUT_MS/*AIDEN workaround* cmd_mgr->queue_sz*/);
-        if (!wait_for_completion_killable_timeout(&cmd->complete, tout)) {
+        /* > 0: completed, 0: timed out, < 0: the waiting task got a fatal
+         * signal. In the last two cases the command is still queued and has
+         * to be unlinked before the caller frees it. */
+        long wait_ret = wait_for_completion_killable_timeout(&cmd->complete, tout);
+        if (wait_ret <= 0) {
+            if (wait_ret == 0)
             printk(KERN_CRIT"%s cmd timed-out cmd_mgr->queue_sz:%d\n", __func__,cmd_mgr->queue_sz);
         #ifdef AICWF_SDIO_SUPPORT
             ret = aicwf_sdio_writeb(sdiodev, SDIOWIFI_WAKEUP_REG, 2);
@@ -226,13 +246,18 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
             cmd_dump(cmd);
             spin_lock_bh(&cmd_mgr->lock);
             //AIDEN workaround 
-            cmd_mgr->state = RWNX_CMD_MGR_STATE_CRASHED;
+            if (wait_ret == 0)
+                cmd_mgr->state = RWNX_CMD_MGR_STATE_CRASHED;
             if (!(cmd->flags & RWNX_CMD_FLAG_DONE)) {
-                cmd->result = -ETIMEDOUT;
+                cmd->result = wait_ret ? -EINTR : -ETIMEDOUT;
                 cmd_complete(cmd_mgr, cmd);
             }
-			ret = -ETIMEDOUT;
+			ret = wait_ret ? -EINTR : -ETIMEDOUT;
             spin_unlock_bh(&cmd_mgr->lock);
+            /* a command deferred behind this one is now at the head of the
+             * queue: have the work push it, as on normal completion */
+            if (wait_ret < 0 && !list_empty(&cmd_mgr->cmds) && usbdev->state == USB_UP_ST)
+                WAKE_CMD_WORK(cmd_mgr);
         }
 		else{
 			rwnx_cmd_free(cmd);//kfree(cmd);AIDEN

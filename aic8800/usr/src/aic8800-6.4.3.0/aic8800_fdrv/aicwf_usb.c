@@ -297,7 +297,7 @@ static void aicwf_usb_rx_complete(struct urb *urb)
 
         if(!aicwf_rxbuff_enqueue(usb_dev->dev, &rx_priv->rxq, rx_buff)){
             spin_unlock_irqrestore(&rx_priv->rxqlock, flags);
-            usb_err("rx_priv->rxq is over flow!!!\n");
+            usb_err_ratelimited("rx_priv->rxq is over flow!!!\n");
             aicwf_prealloc_rxbuff_free(rx_buff, &rx_priv->rxbuff_lock);
             aicwf_usb_rx_buf_put(usb_dev, usb_buf);
             aicwf_usb_rx_submit_all_urb_(usb_dev);
@@ -305,10 +305,7 @@ static void aicwf_usb_rx_complete(struct urb *urb)
         }
         spin_unlock_irqrestore(&rx_priv->rxqlock, flags);
         atomic_inc(&rx_priv->rx_cnt);
-            
-        if(atomic_read(&rx_priv->rx_cnt) == 1){
-            complete(&rx_priv->usbdev->bus_if->busrx_trgg);
-        }
+        complete(&rx_priv->usbdev->bus_if->busrx_trgg);
 
         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
         aicwf_usb_rx_submit_all_urb_(usb_dev);
@@ -378,7 +375,7 @@ static void aicwf_usb_rx_complete(struct urb *urb)
         #endif
         if(!aicwf_rxframe_enqueue(usb_dev->dev, &rx_priv->rxq, skb)){
             spin_unlock_irqrestore(&rx_priv->rxqlock, flags);
-            usb_err("rx_priv->rxq is over flow!!!\n");
+            usb_err_ratelimited("rx_priv->rxq is over flow!!!\n");
             aicwf_dev_skb_free(skb);
             aicwf_usb_rx_buf_put(usb_dev, usb_buf);
             aicwf_usb_rx_submit_all_urb_(usb_dev);
@@ -388,10 +385,7 @@ static void aicwf_usb_rx_complete(struct urb *urb)
         atomic_inc(&rx_priv->rx_cnt);
 		
 #ifndef CONFIG_RX_TASKLET 
-		//if(!rx_priv->rx_thread_working && (atomic_read(&rx_priv->rx_cnt)>0)){
-		if(atomic_read(&rx_priv->rx_cnt) == 1){
-        	complete(&rx_priv->usbdev->bus_if->busrx_trgg);
-		}
+        complete(&rx_priv->usbdev->bus_if->busrx_trgg);
 #else
         tasklet_schedule(&rx_priv->usbdev->recv_tasklet);
 #endif
@@ -448,7 +442,7 @@ static void aicwf_usb_msg_rx_complete(struct urb *urb)
         spin_lock_irqsave(&rx_priv->msg_rxqlock, flags);
         if(!aicwf_rxframe_enqueue(usb_dev->dev, &rx_priv->msg_rxq, skb)){
             spin_unlock_irqrestore(&rx_priv->msg_rxqlock, flags);
-            usb_err("rx_priv->rxq is over flow!!!\n");
+            usb_err_ratelimited("rx_priv->rxq is over flow!!!\n");
             aicwf_dev_skb_free(skb);
             return;
         }
@@ -508,8 +502,7 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
         usb_unanchor_urb(usb_buf->urb);
         aicwf_prealloc_rxbuff_free(rx_buff, &usb_dev->rx_priv->rxbuff_lock);
         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
-
-        msleep(100);
+        return ret;
     }else{
     	atomic_inc(&rx_urb_cnt);
 	}
@@ -535,7 +528,7 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
     skb = __dev_alloc_skb(AICWF_USB_MAX_PKT_SIZE, GFP_ATOMIC/*GFP_KERNEL*/);
     if (!skb) {
         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
-        return -1;
+        return -ENOMEM;
     }
 
     usb_buf->skb = skb;
@@ -555,14 +548,23 @@ static int aicwf_usb_submit_rx_urb(struct aic_usb_dev *usb_dev,
         aicwf_dev_skb_free(usb_buf->skb);
         usb_buf->skb = NULL;
         aicwf_usb_rx_buf_put(usb_dev, usb_buf);
-
-        msleep(100);
+        return ret;
     }else{
     	atomic_inc(&rx_urb_cnt);
 	}
     return 0;
 }
 #endif
+
+/* The refill runs from URB completion handlers, so it must neither sleep nor
+ * retry in a loop. On a failure that can go away (no memory, host controller
+ * busy) the retry is left to a work item, which waits in process context; if
+ * the device is gone there is nothing to retry. */
+static bool aicwf_usb_rx_refill_retry(struct aic_usb_dev *usb_dev, int err)
+{
+    return usb_dev->state == USB_UP_ST && err != -ENODEV &&
+           err != -EPERM && err != -ESHUTDOWN && err != -1;
+}
 
 static void aicwf_usb_rx_submit_all_urb(struct aic_usb_dev *usb_dev)
 {
@@ -575,10 +577,13 @@ static void aicwf_usb_rx_submit_all_urb(struct aic_usb_dev *usb_dev)
     }
 
     while((usb_buf = aicwf_usb_rx_buf_get(usb_dev)) != NULL) {
-        if (aicwf_usb_submit_rx_urb(usb_dev, usb_buf)) {
+        int err = aicwf_usb_submit_rx_urb(usb_dev, usb_buf);
+
+        if (err) {
             AICWFDBG(LOGERROR, "usb rx refill fail\n");
-            if (usb_dev->state != USB_UP_ST)
-                return;
+            if (aicwf_usb_rx_refill_retry(usb_dev, err))
+                schedule_work(&usb_dev->rx_urb_work);
+            return;
         }
     }
 }
@@ -602,7 +607,7 @@ static int aicwf_usb_submit_msg_rx_urb(struct aic_usb_dev *usb_dev,
     skb = __dev_alloc_skb(AICWF_USB_MAX_PKT_SIZE, GFP_ATOMIC);
     if (!skb) {
         aicwf_usb_msg_rx_buf_put(usb_dev, usb_buf);
-        return -1;
+        return -ENOMEM;
     }
 
     usb_buf->skb = skb;
@@ -622,8 +627,7 @@ static int aicwf_usb_submit_msg_rx_urb(struct aic_usb_dev *usb_dev,
         aicwf_dev_skb_free(usb_buf->skb);
         usb_buf->skb = NULL;
         aicwf_usb_msg_rx_buf_put(usb_dev, usb_buf);
-
-        msleep(100);
+        return ret;
     }
     return 0;
 }
@@ -639,10 +643,13 @@ static void aicwf_usb_msg_rx_submit_all_urb(struct aic_usb_dev *usb_dev)
     }
 
     while((usb_buf = aicwf_usb_msg_rx_buf_get(usb_dev)) != NULL) {
-        if (aicwf_usb_submit_msg_rx_urb(usb_dev, usb_buf)) {
+        int err = aicwf_usb_submit_msg_rx_urb(usb_dev, usb_buf);
+
+        if (err) {
             AICWFDBG(LOGERROR, "usb msg rx refill fail\n");
-            if (usb_dev->state != USB_UP_ST)
-                return;
+            if (aicwf_usb_rx_refill_retry(usb_dev, err))
+                schedule_work(&usb_dev->msg_rx_urb_work);
+            return;
         }
     }
 }
@@ -672,6 +679,24 @@ static void aicwf_usb_msg_rx_prepare(struct aic_usb_dev *usb_dev)
 #endif
 
 
+#ifndef CONFIG_USB_TX_AGGR
+/* usb_buf->skb is a real skb for data frames, but for frames that need a
+ * confirmation (usb_buf->cfm) it is the kmalloc'ed copy made in
+ * aicwf_usb_bus_txdata(), as in aicwf_usb_tx_complete(). */
+static void aicwf_usb_tx_buf_free_data(struct aicwf_usb_buf *usb_buf)
+{
+#if !defined CONFIG_USB_NO_TRANS_DMA_MAP
+    if (usb_buf->cfm)
+        kfree(usb_buf->skb);
+    else
+#else
+    if (!usb_buf->cfm)
+#endif
+        dev_kfree_skb_any(usb_buf->skb);
+    usb_buf->skb = NULL;
+}
+#endif
+
 static void aicwf_usb_tx_prepare(struct aic_usb_dev *usb_dev)
 {
     struct aicwf_usb_buf *usb_buf;
@@ -681,8 +706,7 @@ static void aicwf_usb_tx_prepare(struct aic_usb_dev *usb_dev)
             &usb_dev->tx_post_count, &usb_dev->tx_post_lock);
         #ifndef CONFIG_USB_TX_AGGR
         if(usb_buf->skb) {
-            dev_kfree_skb(usb_buf->skb);
-            usb_buf->skb = NULL;
+            aicwf_usb_tx_buf_free_data(usb_buf);
         }
         #endif
         aicwf_usb_tx_queue(usb_dev, &usb_dev->tx_free_list, usb_buf,
@@ -919,8 +943,7 @@ static void aicwf_usb_tx_process(struct aic_usb_dev *usb_dev)
 #ifndef CONFIG_USB_TX_AGGR
 fail:
         usb_txc_sta_flowctrl(usb_buf, usb_dev);
-        dev_kfree_skb(usb_buf->skb);
-        usb_buf->skb = NULL;
+        aicwf_usb_tx_buf_free_data(usb_buf);
         aicwf_usb_tx_queue(usb_dev, &usb_dev->tx_free_list, usb_buf,
                     &usb_dev->tx_free_count, &usb_dev->tx_free_lock);
 #endif
@@ -976,10 +999,14 @@ int usb_bustx_thread(void *data)
         }
 		#endif
         if (!wait_for_completion_interruptible(&bus->bustx_trgg)) {
-            if(usbdev->bus_if->state == BUS_DOWN_ST){
+            /* teardown does complete_all() and then kthread_stop() */
+            if (kthread_should_stop()) {
 				AICWFDBG(LOGINFO, "usb bustx thread will to stop\n");
                 break;
 			}
+            /* the bus is also down while suspended: stay alive for resume */
+            if(usbdev->bus_if->state == BUS_DOWN_ST)
+                continue;
             #ifdef CONFIG_USB_TX_AGGR
             if ((usbdev->tx_post_count > 0) || !aicwf_is_framequeue_empty(&usbdev->tx_priv->txq))
             #else
@@ -1020,10 +1047,12 @@ int usb_busrx_thread(void *data)
 #endif
 		//rx_priv->rx_thread_working = 0;//AIDEN
         if (!wait_for_completion_interruptible(&bus_if->busrx_trgg)) {
-            if(bus_if->state == BUS_DOWN_ST){
+            if (kthread_should_stop()) {
 				AICWFDBG(LOGINFO, "usb busrx thread will to stop\n");
 				break;
             }
+            if(bus_if->state == BUS_DOWN_ST)
+                continue;
 			//rx_priv->rx_thread_working = 1;//AIDEN
             aicwf_process_rxframes(rx_priv);
         }
@@ -1060,11 +1089,16 @@ int usb_msg_busrx_thread(void *data)
             break;
         }
         if (!wait_for_completion_interruptible(&bus_if->msg_busrx_trgg)) {
-            if(bus_if->state == BUS_DOWN_ST)
+            if (kthread_should_stop())
                 break;
+            if(bus_if->state == BUS_DOWN_ST)
+                continue;
             aicwf_process_msg_rxframes(rx_priv);
         }
     }
+
+    /* never return before kthread_stop(): it would use a freed task */
+    aic_thread_wait_stop();
 
     return 0;
 }
@@ -1420,6 +1454,14 @@ static int aicwf_usb_bus_txdata(struct device *dev, struct sk_buff *skb)
         #else
         buf = kmalloc(skb->len + 1, GFP_ATOMIC/*GFP_KERNEL*/);
         #endif
+        if (!buf) {
+            aicwf_usb_tx_queue(usb_dev, &usb_dev->tx_free_list, usb_buf,
+                    &usb_dev->tx_free_count, &usb_dev->tx_free_lock);
+            kmem_cache_free(rwnx_hw->sw_txhdr_cache, txhdr->sw_hdr);
+            dev_kfree_skb_any(skb);
+            ret = -ENOMEM;
+            goto flow_ctrl;
+        }
         index += sizeof(usb_header);
         memcpy(&buf[index], (u8 *)(long)&txhdr->sw_hdr->desc, sizeof(struct txdesc_api));
         index += sizeof(struct txdesc_api);
@@ -1642,6 +1684,8 @@ static void aicwf_usb_rx_urb_work(struct work_struct *work)
 {
     struct aic_usb_dev *usb_dev = container_of(work, struct aic_usb_dev, rx_urb_work);
 
+    /* only scheduled to retry a failed refill: give the cause time to clear */
+    msleep(100);
     aicwf_usb_rx_submit_all_urb(usb_dev);
 }
 
@@ -1650,6 +1694,7 @@ static void aicwf_usb_msg_rx_urb_work(struct work_struct *work)
 {
     struct aic_usb_dev *usb_dev = container_of(work, struct aic_usb_dev, msg_rx_urb_work);
 
+    msleep(100);
     aicwf_usb_msg_rx_submit_all_urb(usb_dev);
 }
 #endif
@@ -2076,6 +2121,10 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
 
 out_free_bus:
     aicwf_bus_deinit(dev);
+    if (usb_dev->rx_priv) {
+        aicwf_rx_deinit(usb_dev->rx_priv);
+        usb_dev->rx_priv = NULL;
+    }
     kfree(bus_if);
 out_free_usb:
     aicwf_usb_deinit(usb_dev);

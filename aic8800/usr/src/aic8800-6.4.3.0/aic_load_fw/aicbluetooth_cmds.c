@@ -47,13 +47,15 @@ static void cmd_complete(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
 static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
 {
     bool defer_push = false;
+    int ret = 0;
 
     spin_lock_bh(&cmd_mgr->lock);
 
     if (cmd_mgr->state == RWNX_CMD_MGR_STATE_CRASHED) {
         printk(KERN_CRIT"cmd queue crashed\n");
-        cmd->result = -EPIPE;
         spin_unlock_bh(&cmd_mgr->lock);
+        kfree(cmd->a2e_msg);
+        kfree(cmd);
         return -EPIPE;
     }
 
@@ -63,8 +65,9 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
         if (cmd_mgr->queue_sz == cmd_mgr->max_queue_sz) {
             printk(KERN_CRIT"Too many cmds (%d) already queued\n",
                    cmd_mgr->max_queue_sz);
-            cmd->result = -ENOMEM;
             spin_unlock_bh(&cmd_mgr->lock);
+            kfree(cmd->a2e_msg);
+            kfree(cmd);
             return -ENOMEM;
         }
         last = list_entry(cmd_mgr->cmds.prev, struct rwnx_cmd, list);
@@ -98,26 +101,33 @@ static int cmd_mgr_queue(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd)
 
     if (!(cmd->flags & RWNX_CMD_FLAG_NONBLOCK)) {
         unsigned long tout = msecs_to_jiffies(RWNX_80211_CMD_TIMEOUT_MS * cmd_mgr->queue_sz);
-        if (!wait_for_completion_killable_timeout(&cmd->complete, tout)) {
-            printk(KERN_CRIT"cmd timed-out\n");
+        long left = wait_for_completion_killable_timeout(&cmd->complete, tout);
+
+        if (left <= 0) {
+            int err = left ? (int)left : -ETIMEDOUT;
+
+            printk(KERN_CRIT"cmd %s\n", left ? "interrupted" : "timed-out");
 
             cmd_dump(cmd);
             spin_lock_bh(&cmd_mgr->lock);
-            cmd_mgr->state = RWNX_CMD_MGR_STATE_CRASHED;
+            /* the CFM may have completed the command in the meantime */
             if (!(cmd->flags & RWNX_CMD_FLAG_DONE)) {
-                cmd->result = -ETIMEDOUT;
+                /* a fatal signal says nothing about the state of the device */
+                if (!left)
+                    cmd_mgr->state = RWNX_CMD_MGR_STATE_CRASHED;
+                cmd->result = err;
                 cmd_complete(cmd_mgr, cmd);
+                ret = err;
             }
             spin_unlock_bh(&cmd_mgr->lock);
         }
-        else{
-            kfree(cmd);
-        }
+        /* unlinked from cmd_mgr->cmds in every case */
+        kfree(cmd);
     } else {
         cmd->result = 0;
     }
 
-    return 0;
+    return ret;
 }
 
 static int cmd_mgr_run_callback(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd *cmd,
@@ -158,7 +168,9 @@ static int cmd_mgr_msgind(struct rwnx_cmd_mgr *cmd_mgr, struct rwnx_cmd_e2amsg *
                 }
 
                 if (cmd->e2a_msg && msg->param_len)
-                    memcpy(cmd->e2a_msg, &msg->param, msg->param_len);
+                    /* every caller passing a cfm buffer passes a dbg_mem_read_cfm */
+                    memcpy(cmd->e2a_msg, &msg->param,
+                           min_t(u32, msg->param_len, sizeof(struct dbg_mem_read_cfm)));
 
                 if (RWNX_CMD_WAIT_COMPLETE(cmd->flags))
                     cmd_complete(cmd_mgr, cmd);
@@ -197,6 +209,7 @@ static void cmd_mgr_drain(struct rwnx_cmd_mgr *cmd_mgr)
     list_for_each_entry_safe(cur, nxt, &cmd_mgr->cmds, list) {
         list_del(&cur->list);
         cmd_mgr->queue_sz--;
+        cur->flags |= RWNX_CMD_FLAG_DONE;
         if (!(cur->flags & RWNX_CMD_FLAG_NONBLOCK))
             complete(&cur->complete);
     }
@@ -228,6 +241,10 @@ void rwnx_cmd_mgr_init(struct rwnx_cmd_mgr *cmd_mgr)
 
 void rwnx_cmd_mgr_deinit(struct rwnx_cmd_mgr *cmd_mgr)
 {
+    /* never initialised (early probe failure) or already torn down */
+    if (!cmd_mgr->print)
+        return;
+
     cmd_mgr->print(cmd_mgr);
     cmd_mgr->drain(cmd_mgr);
     cmd_mgr->print(cmd_mgr);
@@ -318,6 +335,11 @@ static int rwnx_send_msg(struct aic_usb_dev *usbdev, const void *msg_params,
 
     nonblock = 0;
     cmd = kzalloc(sizeof(struct rwnx_cmd), nonblock ? GFP_ATOMIC : GFP_KERNEL);
+    if (!cmd) {
+        rwnx_msg_free(msg, msg_params);
+        printk("%s: cmd alloc failed\n", __func__);
+        return -ENOMEM;
+    }
     cmd->result  = -EINTR;
     cmd->id      = msg->id;
     cmd->reqid   = reqid;
@@ -453,6 +475,10 @@ static msg_cb_fct *msg_hdlrs[] = {
 
 void rwnx_rx_handle_msg(struct aic_usb_dev *usbdev, struct ipc_e2a_msg *msg)
 {
+    /* msg->id comes from the device; only DBG messages have a handler table */
+    if (MSG_T(msg->id) != TASK_DBG || MSG_I(msg->id) >= ARRAY_SIZE(dbg_hdlrs))
+        return;
+
     usbdev->cmd_mgr.msgind(&usbdev->cmd_mgr, msg,
                             msg_hdlrs[MSG_T(msg->id)][MSG_I(msg->id)]);
 }

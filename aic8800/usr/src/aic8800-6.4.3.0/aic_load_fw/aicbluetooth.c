@@ -1,5 +1,7 @@
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/sched.h>
+#include <linux/fs_struct.h>
 #include "aicbluetooth_cmds.h"
 #include "aicwf_usb.h"
 #include "aic_txrxif.h"
@@ -315,6 +317,10 @@ static int aic_load_firmware(u32 ** fw_buf, const char *name, struct device *dev
 
 
 	buffer = vmalloc(size);
+	if (!buffer) {
+		release_firmware(fw);
+		return -1;
+	}
 	memset(buffer, 0, size);
 	memcpy(buffer, dst, size);
 	
@@ -379,9 +385,9 @@ static int aic_load_firmware(u32 ** fw_buf, const char *name, struct device *dev
 
 
     /* open the firmware file */
-    fp=filp_open(path, O_RDONLY, 0);
+    fp=aic_fw_filp_open(path);
     if(IS_ERR(fp) || (!fp)){
-            printk("%s: %s file failed to open\n", __func__, name);
+            printk("%s: %s open failed: %ld\n", __func__, path, PTR_ERR(fp));
             if(IS_ERR(fp))
 		printk("is_Err\n");
 	if((!fp))
@@ -404,7 +410,6 @@ static int aic_load_firmware(u32 ** fw_buf, const char *name, struct device *dev
 
     /* start to read from firmware file */
     buffer = vmalloc(size);
-    memset(buffer, 0, size);
     if(!buffer){
             *fw_buf=NULL;
             __putname(path);
@@ -412,6 +417,7 @@ static int aic_load_firmware(u32 ** fw_buf, const char *name, struct device *dev
             fp=NULL;
             return -1;
     }
+    memset(buffer, 0, size);
 
 
     #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 13, 16)
@@ -905,6 +911,22 @@ void get_fw_path(char* fw_path){
 	}
 } 
 
+struct file *aic_fw_filp_open(const char *path)
+{
+#ifdef scoped_with_init_fs
+	if (current->flags & PF_KTHREAD) {
+		struct file *fp;
+
+		scoped_with_init_fs()
+			fp = filp_open(path, O_RDONLY, 0);
+		return fp;
+	}
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+#error "scoped_with_init_fs() missing: kthread firmware opens need init's root on 7.3+"
+#endif
+	return filp_open(path, O_RDONLY, 0);
+}
+
 void set_testmode(int val){
 	testmode = val;
 }
@@ -933,6 +955,7 @@ u32 get_flash_bin_crc(void)
 }
 
 EXPORT_SYMBOL(get_fw_path);
+EXPORT_SYMBOL_GPL(aic_fw_filp_open);
 
 EXPORT_SYMBOL(get_testmode);
 
@@ -1102,19 +1125,19 @@ void rwnx_plat_userconfig_parsing(char *buffer, int size){
 		//Fill data to command and value
 		if(parse_state == PRINT){
 			command[0] = 0x01;
-			value[char_counter] = buffer[i];
-			char_counter++;
+			if (char_counter < sizeof(value) - 1)
+				value[char_counter++] = buffer[i];
 		}else if(parse_state == CMD){
 			if(command[0] != 0 && buffer[i] == '='){
 				parse_state = GET_VALUE;
 				char_counter = 0;
 				continue;
 			}
-			command[char_counter] = buffer[i];
-			char_counter++;
+			if (char_counter < sizeof(command) - 1)
+				command[char_counter++] = buffer[i];
 		}else if(parse_state == GET_VALUE){
-			value[char_counter] = buffer[i];
-			char_counter++;
+			if (char_counter < sizeof(value) - 1)
+				value[char_counter++] = buffer[i];
 		}
 	}
 
@@ -1201,7 +1224,18 @@ struct aicbt_patch_table *aicbt_patch_table_alloc(struct aic_usb_dev *usbdev,con
 
 	while (p - rawdata < size) {
 		//printk("size = %d  p - rawdata = %d \r\n", size, p - rawdata);
+		/* need a full record header: 16 (name) + 4 (type) + 4 (len) */
+		if ((size - (p - rawdata)) < 24) {
+			printk("patch table: truncated record header\n");
+			ret = -1;
+			goto err;
+		}
+
 		new = (struct aicbt_patch_table *)vmalloc(sizeof(struct aicbt_patch_table));
+		if (!new) {
+			ret = -1;
+			goto err;
+		}
 		memset(new, 0, sizeof(struct aicbt_patch_table));
 		if (head == NULL) {
 			head = new;
@@ -1212,6 +1246,10 @@ struct aicbt_patch_table *aicbt_patch_table_alloc(struct aic_usb_dev *usbdev,con
 		}
 
 		cur->name = (char *)vmalloc(sizeof(char) * 16);
+		if (!cur->name) {
+			ret = -1;
+			goto err;
+		}
 		memset(cur->name, 0, sizeof(char) * 16);
 		memcpy(cur->name, p, 16);
 		p += 16;
@@ -1225,7 +1263,18 @@ struct aicbt_patch_table *aicbt_patch_table_alloc(struct aic_usb_dev *usbdev,con
 		if((cur->type )  >= 1000 || cur->len == 0) {//Temp Workaround
 			cur->len = 0;
 		}else{
+			/* len*8 must fit in the remaining bytes (guards u32 overflow
+			   and reading past the firmware buffer) */
+			if ((u64)cur->len * 8 > (u64)(size - (p - rawdata))) {
+				printk("patch table: bad record len %u\n", cur->len);
+				ret = -1;
+				goto err;
+			}
 			cur->data = (uint32_t *)vmalloc(sizeof(uint8_t) * cur->len * 8);
+			if (!cur->data) {
+				ret = -1;
+				goto err;
+			}
 			memset(cur->data, 0, sizeof(uint8_t) * cur->len * 8);
 			memcpy(cur->data, p, cur->len * 8);
 			p += cur->len * 8;
@@ -1321,8 +1370,10 @@ int aicbt_patch_table_load(struct aic_usb_dev *usbdev, struct aicbt_patch_table 
 		}
 		for (i = 0; i < p->len; i++) {
 			ret = rwnx_send_dbg_mem_write_req(usbdev, *data, *(data + 1));
-			if (ret != 0)
+			if (ret != 0) {
+				aicbt_patch_table_free(head);
 				return ret;
+			}
 			data += 2;
 		}
 		if (p->type == AICBT_PT_PWRON)
@@ -1410,7 +1461,18 @@ int rwnx_plat_bin_fw_patch_table_upload_android(struct aic_usb_dev *usbdev, char
 
 	while (p - rawdata < size) {
 		//printk("size = %d  p - rawdata = %d \r\n", size, p - rawdata);
+		/* need a full record header: 16 (name) + 4 (type) + 4 (len) */
+		if ((size - (p - rawdata)) < 24) {
+			printk("patch table: truncated record header\n");
+			ret = -1;
+			goto err;
+		}
+
 		new = (struct aicbt_patch_table *)vmalloc(sizeof(struct aicbt_patch_table));
+		if (!new) {
+			ret = -1;
+			goto err;
+		}
 		memset(new, 0, sizeof(struct aicbt_patch_table));
 		if (head == NULL) {
 			head = new;
@@ -1421,6 +1483,10 @@ int rwnx_plat_bin_fw_patch_table_upload_android(struct aic_usb_dev *usbdev, char
 		}
 
 		cur->name = (char *)vmalloc(sizeof(char) * 16);
+		if (!cur->name) {
+			ret = -1;
+			goto err;
+		}
 		memset(cur->name, 0, sizeof(char) * 16);
 		memcpy(cur->name, p, 16);
 		p += 16;
@@ -1434,7 +1500,18 @@ int rwnx_plat_bin_fw_patch_table_upload_android(struct aic_usb_dev *usbdev, char
 		if((cur->type )  >= 1000 || cur->len == 0) {//Temp Workaround
 			cur->len = 0;
 		}else{
+			/* len*8 must fit in the remaining bytes (guards u32 overflow
+			   and reading past the firmware buffer) */
+			if ((u64)cur->len * 8 > (u64)(size - (p - rawdata))) {
+				printk("patch table: bad record len %u\n", cur->len);
+				ret = -1;
+				goto err;
+			}
 			cur->data = (uint32_t *)vmalloc(sizeof(uint8_t) * cur->len * 8);
+			if (!cur->data) {
+				ret = -1;
+				goto err;
+			}
 			memset(cur->data, 0, sizeof(uint8_t) * cur->len * 8);
 			memcpy(cur->data, p, cur->len * 8);
 			p += cur->len * 8;
@@ -1447,7 +1524,7 @@ int rwnx_plat_bin_fw_patch_table_upload_android(struct aic_usb_dev *usbdev, char
 
 	return ret;
 err:
-	//aicbt_patch_table_free(&head);
+	aicbt_patch_table_free(head);
 
 	if (rawdata){
 		vfree(rawdata);

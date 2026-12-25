@@ -11,7 +11,7 @@ help() {
     cat <<EOF
 Usage: $0 <dh_install | make | postinst | postrm | troubleshoot>
 
-Handle BrosTrend driver installation and support tasks.
+Handle driver installation and support tasks.
 EOF
 }
 
@@ -80,33 +80,28 @@ cmd_make() {
 cmd_postinst() {
     local link
 
-    # Remove all links, both legacy and new ones
+    # This package no longer sets up the BrosTrend apt repository: their
+    # unpatched aic8800-dkms would replace this driver on the next upgrade.
+    # Earlier versions linked the repository and its key to files that this
+    # package used to ship, so remove those links once they dangle. Links
+    # that still resolve belong to another BrosTrend package: leave them.
     for link in /etc/apt/trusted.gpg.d/brostrend.gpg \
         /etc/apt/trusted.gpg.d/trendtechcn.gpg \
         /etc/apt/sources.list.d/brostrend.list \
-        /etc/apt/sources.list.d/trendtechcn.list \
-        "/etc/modprobe.d/$MOD.conf"; do
-        if [ -L "$link" ]; then
+        /etc/apt/sources.list.d/trendtechcn.list; do
+        if [ -L "$link" ] && [ ! -e "$link" ]; then
             rm -f "$link"
         fi
     done
+    if [ -L "/etc/modprobe.d/$MOD.conf" ]; then
+        rm -f "/etc/modprobe.d/$MOD.conf"
+    fi
     # Symlink our modprobe options/blacklist file
     link="/usr/src/$PKG-$VER/$MOD.conf"
     if [ -f "$link" ] &&
         [ -d /etc/modprobe.d ] &&
         [ ! -e "/etc/modprobe.d/$MOD.conf" ]; then
         ln -s "$link" /etc/modprobe.d/
-    fi
-    # Assume this package is the newest; link to that
-    link=/usr/share/$PKG-dkms/brostrend.gpg
-    if [ -d /etc/apt/trusted.gpg.d ] &&
-        [ ! -e /etc/apt/trusted.gpg.d/brostrend.gpg ]; then
-        ln -s "$link" /etc/apt/trusted.gpg.d/
-    fi
-    link=/usr/share/$PKG-dkms/brostrend.list
-    if [ -d /etc/apt/sources.list.d ] &&
-        [ ! -e /etc/apt/sources.list.d/brostrend.list ]; then
-        ln -s "$link" /etc/apt/sources.list.d/
     fi
 }
 

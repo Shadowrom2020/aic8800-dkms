@@ -266,14 +266,11 @@ struct rwnx_csa {
     int count;
     int status;
     int ch_idx;
-    struct work_struct work;
 };
 
 struct apm_probe_sta {
-       u8 sta_mac_addr[6];
        u8 vif_idx;
        u64 probe_id;
-       struct work_struct apmprobestaWork;
        struct workqueue_struct *apmprobesta_wq;
 };
 
@@ -357,6 +354,7 @@ struct rwnx_vif {
                                     the AP */
             struct rwnx_sta *tdls_sta; /* Pointer to the TDLS station */
             bool external_auth;  /* Indicate if external authentication is in progress */
+            bool is_roam;
             u8 group_cipher_type;
             u8 paired_cipher_type;
             //connected network info start
@@ -394,6 +392,11 @@ struct rwnx_vif {
 	u8_l key_has_add;
 	u8_l is_p2p_vif;
 	struct apm_probe_sta sta_probe;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+	struct wiphy_work csa_work;
+#else
+	struct work_struct csa_work;
+#endif
 
     #ifdef CONFIG_BR_SUPPORT
 	spinlock_t			    br_ext_lock;
@@ -446,6 +449,14 @@ struct rwnx_rx_rate_stats {
     int rate_cnt;
 };
 
+struct rwnx_sta_traffic {
+    u64 rx_bytes;
+    u64 tx_bytes;
+    u32 rx_packets;
+    u32 tx_packets;
+    unsigned long last_rx_time;
+};
+
 /**
  * struct rwnx_sta_stats - Structure Used to store statistics specific to a STA
  *
@@ -457,6 +468,7 @@ struct rwnx_sta_stats {
     struct hw_vect last_rx;
     struct rwnx_rx_rate_stats rx_rate;
 //#endif
+    struct rwnx_sta_traffic traffic;
 };
 
 #if (defined CONFIG_HE_FOR_OLD_KERNEL) || (defined CONFIG_VHT_FOR_OLD_KERNEL)
@@ -526,7 +538,7 @@ struct rwnx_amsdu_stats {
 
 struct rwnx_stats {
     int cfm_balance[NX_TXQ_CNT];
-    unsigned long last_rx, last_tx; /* jiffies */
+    unsigned long last_rx; /* jiffies */
     int ampdus_tx[IEEE80211_MAX_AMPDU_BUF];
     int ampdus_rx[IEEE80211_MAX_AMPDU_BUF];
     int ampdus_rx_map[4];
@@ -707,6 +719,9 @@ struct rwnx_hw {
     struct workqueue_struct *apmStaloss_wq;
     u8 apm_vif_idx;
     u8 sta_mac_addr[6];
+
+    struct delayed_work cca_fix_work;
+    atomic_t cca_fix_due;
 
 	struct sta_tx_flowctrl sta_flowctrl[NX_REMOTE_STA_MAX];
 #if 0

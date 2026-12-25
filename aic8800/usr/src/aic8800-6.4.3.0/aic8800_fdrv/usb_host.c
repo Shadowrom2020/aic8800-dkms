@@ -7,6 +7,7 @@
  */
 
 
+#include "rwnx_defs.h"
 #include "usb_host.h"
 //#include "ipc_compat.h"
 #include "rwnx_tx.h"
@@ -80,6 +81,7 @@ void aicwf_usb_host_tx_cfm_handler(struct usb_host_env_tag *env, u32 *data)
     //struct rwnx_hw *rwnx_hw = (struct rwnx_hw *)env->pthis;
     struct sk_buff *skb = NULL;
     struct rwnx_txhdr *txhdr;
+    int cfm_ret;
 	AICWFDBG(LOGTRACE, "%s Enter \n", __func__);
     //printk("sdio_host_tx_cfm_handler, %d, 0x%08x\r\n", queue_idx, data[1]);
     // TX confirmation descriptors have been received
@@ -115,7 +117,12 @@ void aicwf_usb_host_tx_cfm_handler(struct usb_host_env_tag *env, u32 *data)
         txhdr->hw_hdr.cfm.status = (union rwnx_hw_txstatus)data[0];
         //txhdr->hw_hdr.status = data[1];
         //if (env->cb.send_data_cfm(env->pthis, host_id) != 0)
-        if (rwnx_txdatacfm(env->pthis, (void *)host_id) != 0)
+        /* rwnx_txdatacfm() updates the txq/hwq lists and must run under
+         * tx_lock, as in ipc_host_irq(); here we are in the rx thread */
+        spin_lock_bh(&((struct rwnx_hw *)env->pthis)->tx_lock);
+        cfm_ret = rwnx_txdatacfm(env->pthis, (void *)host_id);
+        spin_unlock_bh(&((struct rwnx_hw *)env->pthis)->tx_lock);
+        if (cfm_ret != 0)
         {
             // No more confirmations, so put back the used index at its initial value
             env->txdesc_used_idx[queue_idx] = used_idx;

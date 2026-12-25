@@ -2,10 +2,22 @@
 
 [![Build dkms package](https://github.com/Shadowrom2020/aic8800-dkms/actions/workflows/build.yml/badge.svg)](https://github.com/Shadowrom2020/aic8800-dkms/actions/workflows/build.yml)
 
-DKMS driver package for AIC8800 USB WiFi sticks, taken from the BrosTrend
-sources and fixed to work with newer Linux kernels (builds against 6.8 up to 7.4-rc5).
+DKMS driver package for AIC8800 USB WiFi sticks (AIC8800DC and AIC8800D80
+based), fixed to build on newer Linux kernels (6.8 up to 7.4-rc5) and with a
+number of reliability fixes.
 
-Original driver from https://linux.brostrend.com
+Where the code comes from:
+
+- `aic_load_fw` (firmware loader) and the firmware files are from the
+  BrosTrend driver package 6.4.3.0, https://linux.brostrend.com
+- `aic8800_fdrv` (the WiFi driver) follows
+  https://github.com/Kiborgik/aic8800dc-linux-patched, including its fix for
+  the reconnect loop when roaming between access points
+- on top of both: fixes for memory-safety, locking and teardown problems found
+  in a review of the code
+
+The package does not add the BrosTrend apt repository to the system: their
+unpatched `aic8800-dkms` would replace this driver on the next `apt upgrade`.
 
 ## Install
 

@@ -157,18 +157,15 @@ void aicwf_tx_deinit(struct aicwf_tx_priv* tx_priv)
         dev_kfree_skb(tx_priv->aggr_buf);
 
     kfree(tx_priv);
-    tx_priv = NULL;
 }
 
 static bool aicwf_another_ptk(struct sk_buff *skb)
 {
-    u8 *data;
     u16 aggr_len = 0;
 
     if(skb->data == NULL || skb->len == 0) {
         return false;
     }
-    data = skb->data;
     aggr_len = (*skb->data | (*(skb->data + 1) << 8));
     if(aggr_len == 0) {
         return false;
@@ -203,7 +200,14 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
             data = skb->data;
             pkt_len = (*skb->data | (*(skb->data + 1) << 8));
 
+            /* pkt_len comes from the device */
+            if (skb->len < 4)
+                break;
+
             if((skb->data[2] & USB_TYPE_CFG) != USB_TYPE_CFG) { // type : data
+                if (pkt_len + RX_HWHRD_LEN > skb->len)
+                    break;
+
                 aggr_len = pkt_len + RX_HWHRD_LEN;
 
                 if (aggr_len & (RX_ALIGNMENT - 1))
@@ -220,9 +224,12 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
 
                 skb_put(skb_inblock, aggr_len);
                 memcpy(skb_inblock->data, data, aggr_len);
-                skb_pull(skb, adjust_len);
+                skb_pull(skb, min_t(u32, adjust_len, skb->len));
             }
             else { //  type : config
+                if (pkt_len + 4 > skb->len)
+                    break;
+
                 aggr_len = pkt_len;
 
                 if (aggr_len & (RX_ALIGNMENT - 1))
@@ -241,11 +248,13 @@ int aicwf_process_rxframes(struct aicwf_rx_priv *rx_priv)
                 memcpy(skb_inblock->data, data, aggr_len+4);
                 if((*(skb_inblock->data + 2) & 0x7f) == USB_TYPE_CFG_CMD_RSP)
                     rwnx_rx_handle_msg(rx_priv->usbdev, (struct ipc_e2a_msg *)(skb_inblock->data + 4));
-                skb_pull(skb, adjust_len+4);
+                skb_pull(skb, min_t(u32, adjust_len+4, skb->len));
             }
+
+            dev_kfree_skb(skb_inblock);
+            skb_inblock = NULL;
         }
 
-		dev_kfree_skb(skb_inblock);
         dev_kfree_skb(skb);
         atomic_dec(&rx_priv->rx_cnt);
     }
@@ -312,6 +321,9 @@ static void aicwf_recvframe_queue_deinit(struct list_head *q)
 void aicwf_rx_deinit(struct aicwf_rx_priv* rx_priv)
 {
     //struct reord_ctrl_info *reord_info, *tmp;
+    if (!rx_priv)
+        return;
+
     aicwf_frame_queue_flush(&rx_priv->rxq);
     aicwf_recvframe_queue_deinit(&rx_priv->rxframes_freequeue);
     if (rx_priv->recv_frames)
@@ -325,7 +337,6 @@ void aicwf_rx_deinit(struct aicwf_rx_priv* rx_priv)
     }
 
     kfree(rx_priv);
-    rx_priv = NULL;
 }
 
 bool aicwf_rxframe_enqueue(struct device *dev, struct frame_queue *q, struct sk_buff *pkt)

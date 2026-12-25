@@ -616,6 +616,9 @@ int aicfw_download_fw_8800d80x2(struct aic_usb_dev *usb_dev)
 
         struct ble_wakeup_param_t* wakeup_param = (struct ble_wakeup_param_t*)kmalloc(sizeof(struct ble_wakeup_param_t), GFP_KERNEL);
         uint32_t *write_blocks = (uint32_t *)wakeup_param;
+
+        if (!wakeup_param)
+            return -1;
         
         printk("%s ble scan wakeup \r\n", __func__);
         

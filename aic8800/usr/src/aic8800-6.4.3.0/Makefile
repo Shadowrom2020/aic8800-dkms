@@ -6,7 +6,9 @@ obj-$(CONFIG_AIC8800_WLAN_SUPPORT) += aic8800_fdrv/
 
 ########## config option ##########
 export CONFIG_USE_FW_REQUEST = n
-export CONFIG_PREALLOC_RX_SKB = y
+# aic8800_fdrv is built without CONFIG_PREALLOC_RX_SKB, so with "y" here
+# aic_load_fw would only pin ~32 MB of rx buffers that nothing uses
+export CONFIG_PREALLOC_RX_SKB = n
 export CONFIG_PREALLOC_TXQ = y
 ###################################
 

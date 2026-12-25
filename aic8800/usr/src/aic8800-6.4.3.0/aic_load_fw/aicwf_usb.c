@@ -274,7 +274,6 @@ static void aicwf_usb_tx_process(struct aic_usb_dev *usb_dev)
 {
     struct aicwf_usb_buf *usb_buf;
     int ret = 0;
-    u8* data = NULL;
 
     while(!list_empty(&usb_dev->tx_post_list)) {
         if (usb_dev->state != USB_UP_ST) {
@@ -288,10 +287,11 @@ static void aicwf_usb_tx_process(struct aic_usb_dev *usb_dev)
             usb_err("can not get usb_buf from tx_post_list!\n");
             return;
         }
-        data = usb_buf->skb->data;
 
+        usb_anchor_urb(usb_buf->urb, &usb_dev->tx_submitted);
         ret = usb_submit_urb(usb_buf->urb, GFP_ATOMIC);
         if (ret) {
+            usb_unanchor_urb(usb_buf->urb);
             usb_err("aicwf_usb_bus_tx usb_submit_urb FAILED\n");
             goto fail;
         }
@@ -466,20 +466,23 @@ static void aicwf_usb_free_urb(struct list_head *q, spinlock_t *qlock)
 {
     struct aicwf_usb_buf *usb_buf, *tmp;
     unsigned long flags;
+    LIST_HEAD(to_free);
 
+    /* usb_free_urb() can sleep, so it cannot run under qlock, and the cursor
+     * of a list_for_each_entry_safe() only survives while the lock is held. */
     spin_lock_irqsave(qlock, flags);
-    list_for_each_entry_safe(usb_buf, tmp, q, list) {
+    list_splice_init(q, &to_free);
     spin_unlock_irqrestore(qlock, flags);
+
+    list_for_each_entry_safe(usb_buf, tmp, &to_free, list) {
+        list_del_init(&usb_buf->list);
         if (!usb_buf->urb) {
             usb_err("bad usb_buf\n");
-            spin_lock_irqsave(qlock, flags);
-            break;
+            continue;
         }
         usb_free_urb(usb_buf->urb);
-        list_del_init(&usb_buf->list);
-        spin_lock_irqsave(qlock, flags);
+        usb_buf->urb = NULL;
     }
-    spin_unlock_irqrestore(qlock, flags);
 }
 
 static int aicwf_usb_alloc_rx_urb(struct aic_usb_dev *usb_dev)
@@ -540,12 +543,9 @@ err:
 
 static void aicwf_usb_state_change(struct aic_usb_dev *usb_dev, int state)
 {
-    int old_state;
-
     if (usb_dev->state == state)
         return;
 
-    old_state = usb_dev->state;
     usb_dev->state = state;
 
     if (state == USB_DOWN_ST) {
@@ -627,25 +627,14 @@ static int aicwf_usb_bus_start(struct device *dev)
 
 static void aicwf_usb_cancel_all_urbs(struct aic_usb_dev *usb_dev)
 {
-    struct aicwf_usb_buf *usb_buf, *tmp;
-    unsigned long flags;
-
     if (usb_dev->msg_out_urb)
         usb_kill_urb(usb_dev->msg_out_urb);
 
-    spin_lock_irqsave(&usb_dev->tx_post_lock, flags);
-    list_for_each_entry_safe(usb_buf, tmp, &usb_dev->tx_post_list, list) {
-        spin_unlock_irqrestore(&usb_dev->tx_post_lock, flags);
-        if (!usb_buf->urb) {
-            usb_err("bad usb_buf\n");
-            spin_lock_irqsave(&usb_dev->tx_post_lock, flags);
-            break;
-        }
-        usb_kill_urb(usb_buf->urb);
-        spin_lock_irqsave(&usb_dev->tx_post_lock, flags);
-    }
-    spin_unlock_irqrestore(&usb_dev->tx_post_lock, flags);
-
+    /* Killing the tx_post_list did nothing: aicwf_usb_tx_dequeue() unlinks a
+     * buffer before it is submitted, so in-flight URBs were on no list at all
+     * and outlived the disconnect. Kill rather than poison, so the anchor
+     * keeps working if the bus is started again. */
+    usb_kill_anchored_urbs(&usb_dev->tx_submitted);
     usb_kill_anchored_urbs(&usb_dev->rx_submitted);
 }
 
@@ -690,6 +679,7 @@ static int aicwf_usb_init(struct aic_usb_dev *usb_dev)
 
     init_waitqueue_head(&usb_dev->msg_wait);
     init_usb_anchor(&usb_dev->rx_submitted);
+    init_usb_anchor(&usb_dev->tx_submitted);
 
     spin_lock_init(&usb_dev->tx_free_lock);
     spin_lock_init(&usb_dev->tx_post_lock);
@@ -702,6 +692,9 @@ static int aicwf_usb_init(struct aic_usb_dev *usb_dev)
 
     usb_dev->tx_free_count = 0;
     usb_dev->tx_post_count = 0;
+
+    /* before any goto error: aicwf_usb_deinit() cancels this work */
+    INIT_WORK(&usb_dev->rx_urb_work, aicwf_usb_rx_urb_work);
 
     ret =  aicwf_usb_alloc_rx_urb(usb_dev);
     if (ret) {
@@ -716,11 +709,9 @@ static int aicwf_usb_init(struct aic_usb_dev *usb_dev)
     usb_dev->msg_out_urb = usb_alloc_urb(0, GFP_ATOMIC);
     if (!usb_dev->msg_out_urb) {
         usb_err("usb_alloc_urb (msg out) failed\n");
-        ret = ENOMEM;
+        ret = -ENOMEM;
         goto error;
     }
-
-    INIT_WORK(&usb_dev->rx_urb_work, aicwf_usb_rx_urb_work);
 
     return ret;
     error:
@@ -1291,6 +1282,8 @@ static int bt_config(struct aic_usb_dev *usb_dev)
 }
 #endif
 
+#define PARING_ID_MAX 8
+
 static int get_paring_ids(char* c_paringids, int* i_paringids){
 	int i = 0;
 	int len = strlen(c_paringids);
@@ -1315,6 +1308,10 @@ static int get_paring_ids(char* c_paringids, int* i_paringids){
 	}else{
 		paring_id_num++;
 	}
+
+	/* i_paringids holds PARING_ID_MAX entries */
+	if (paring_id_num > PARING_ID_MAX)
+		paring_id_num = PARING_ID_MAX;
 
 //parsing paring_id
 	for(i = 0; i < paring_id_num; i++){
@@ -1429,17 +1426,19 @@ int aicfw_download_fw_8800(struct aic_usb_dev *usb_dev){
             rwnx_send_dbg_start_app_req(usb_dev, RAM_FW_BLE_SCAN_WAKEUP_ADDR, HOST_START_APP_AUTO);
 #endif
 #if 1
-            paring_ids = (uint32_t*)kmalloc(sizeof(uint32_t) * 8, GFP_KERNEL);
+            paring_ids = (uint32_t*)kmalloc(sizeof(uint32_t) * PARING_ID_MAX, GFP_KERNEL);
             rwnx_plat_bin_fw_upload_android(usb_dev, RAM_FW_BLE_SCAN_WAKEUP_ADDR, FW_BLE_SCAN_WAKEUP_NAME);
             rwnx_send_dbg_mem_write_req(usb_dev, 0x15FF00, 0x53454C42);//magic_num
             rwnx_send_dbg_mem_write_req(usb_dev, 0x15FF04, ble_scan_wakeup_reboot_time);//reboot time
-            paring_id_num = get_paring_ids(paringid, paring_ids);
-            for(i = 0; i < paring_id_num; i++){
-                printk("paring_ids[%d]:0x%X \r\n", i, paring_ids[i]);
-                rwnx_send_dbg_mem_write_req(usb_dev, 0x15FF08 + (4 * i), paring_ids[i]);
+            if (paring_ids) {
+                paring_id_num = get_paring_ids(paringid, paring_ids);
+                for(i = 0; i < paring_id_num; i++){
+                    printk("paring_ids[%d]:0x%X \r\n", i, paring_ids[i]);
+                    rwnx_send_dbg_mem_write_req(usb_dev, 0x15FF08 + (4 * i), paring_ids[i]);
+                }
+                kfree(paring_ids);
             }
             rwnx_send_dbg_start_app_req(usb_dev, RAM_FW_BLE_SCAN_WAKEUP_ADDR, HOST_START_APP_AUTO);
-            kfree(paring_ids);
 #endif
             return -1;
 
@@ -1458,6 +1457,9 @@ int aicfw_download_fw_8800(struct aic_usb_dev *usb_dev){
 */
             struct ble_wakeup_param_t* wakeup_param = (struct ble_wakeup_param_t*)kmalloc(sizeof(struct ble_wakeup_param_t), GFP_KERNEL);
             uint32_t *write_blocks = (uint32_t *)wakeup_param;
+
+            if (!wakeup_param)
+                return -1;
 
             printk("%s ble scan wakeup \r\n", __func__);
 
@@ -1766,11 +1768,15 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
 	}
 
     if (system_config(usb_dev)) {
-        goto out_free_bus;
+        goto out_setup_err;
     }
 
     if (aicfw_download_fw(usb_dev)){
-        goto out_free_bus;
+        /* the BLE scan wakeup modes return nonzero on purpose and keep the
+         * interface bound across the device reboot */
+        if (testmode == FW_BLE_SCAN_WAKEUP_MODE || testmode == FW_BLE_SCAN_AD_FILTER_MODE)
+            goto out_free_bus;
+        goto out_setup_err;
     }
     
     usb_dev->app_cmp = true;
@@ -1778,6 +1784,8 @@ static int aicwf_usb_probe(struct usb_interface *intf, const struct usb_device_i
 
     return 0;
 
+out_setup_err:
+    ret = -EIO;
 out_free_bus:
 	aicwf_bus_deinit(dev);
 	aicwf_rx_deinit(usb_dev->rx_priv);
